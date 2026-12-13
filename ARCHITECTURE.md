@@ -282,6 +282,18 @@ redacted. Unknown tool names are normalized for disguise detection, never execut
 under the normalized name. SQL classification uses normalized SQL while execution
 receives the original checked SQL.
 
+Phase 5 detection uses bounded, process-wide LRU caches to reduce repeated
+variant construction and pattern searches during scoring, credential checks,
+and redaction. `scan_variants` caches 512 entries for strings up to 1024
+characters and 4 entries for strings longer than 1024 and up to 8192
+characters; longer strings are processed uncached. `has_pattern` caches 128
+entries only for texts longer than 1024 and up to 65536 characters; shorter
+and longer texts are checked uncached. These caches retain raw argument
+strings, potentially including denied credentials, until eviction or clearing.
+`Gate.close()` clears both `scan_variants` caches and the `has_pattern` cache
+for the whole process. If a gate is never closed and no other gate clears
+the caches, its cached argument strings remain in memory until eviction.
+
 ### SQL classification
 
 The lexer skips comments, handles quoted strings and identifiers, and accepts a
