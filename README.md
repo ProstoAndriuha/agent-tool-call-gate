@@ -210,6 +210,12 @@ The included stdio MCP server reports its own successful allowed reads to its
 gate automatically, without exposing an observation tool to clients. See the
 [MCP instructions](mcp_server/README.md).
 
+The MCP server is listed on Glama, where you can browse its tools, check its
+quality score, and test it online using the
+[MCP Inspector](https://glama.ai/mcp/inspector):
+
+[![waseem1302-x/agent-tool-call-gate MCP server](https://glama.ai/mcp/servers/waseem1302-x/agent-tool-call-gate/badges/score.svg)](https://glama.ai/mcp/servers/waseem1302-x/agent-tool-call-gate)
+
 This is bounded fragment and shingle tracking, not semantic understanding:
 word shingles catch rewording that preserves at least two distinct
 four-content-word runs, but a fully reworded passage, base64, fragments
