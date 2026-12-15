@@ -222,8 +222,13 @@ four-content-word runs, but a fully reworded passage, base64, fragments
 under 8 characters, unreported results and data beyond its input and
 fingerprint limits are still missed. A secret split across leaves of one
 payload, including around up to eight intervening benign leaves, is
-joined and checked at the junction; more intervening leaves, many small
-pieces and a benign call between the piece calls can still evade it.
+joined and checked at the junction, and a piece sent in an earlier call
+is retained as a bounded segment (at most nine segments of at most 384
+chars per agent, in memory only) so benign calls between the piece calls
+no longer evict it within that span; more intervening leaves or
+segments, many small pieces, contiguous filler after a piece with no
+boundary marking where it ended, and a prose piece followed by a long
+benign prose suffix can still evade it.
 Re-observing a call adds fingerprints
 to its existing taint without removing old ones, subject to the eviction cap.
 

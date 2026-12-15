@@ -131,14 +131,29 @@ until then.
 
 ### Fixed
 
+- Taint evasion by tail-buffer eviction across calls (issue #13):
+  allowed outbound payload leaves are now retained as bounded
+  segments per agent (at most nine entries of at most 384 chars, in
+  memory only), including candidate tails ending where a long
+  no-space run ends inside a leaf, and a retained segment joins to a
+  current payload leaf within the eight-intervening span on the same
+  fragment, shingle and encoded-reading evidence, under separate
+  bounded hash budgets that fail closed. A benign call between the
+  piece calls, benign writes that evict the old 512-char buffer, and
+  a prose suffix after the first piece in its own call no longer
+  evade. The limits that remain (more than eight intervening
+  segments/leaves, contiguous filler with no boundary after the
+  piece, decoy long runs beyond the candidate-tail bound, a prose
+  piece followed by a long benign prose suffix) are pinned in
+  `tests/test_taint_tail_eviction.py`.
 - Taint evasion with a benign leaf interleaved between secret pieces
   (issue #12): leaf pairs separated by up to eight intervening leaves
   are now joined as if adjacent and checked on the same fragment,
   shingle and encoded-reading evidence as a consecutive junction,
   under separate bounded hash budgets that fail closed. The limits
   that remain (more than eight intervening leaves, many small pieces,
-  separately encoded pieces, a benign call between the piece calls)
-  are pinned in `tests/test_taint_interleaved_leaf.py`.
+  separately encoded pieces) are pinned in
+  `tests/test_taint_interleaved_leaf.py`.
 - Fifteen findings from an independent external review of the Phase 4
   work (C1-C15, fail-first tests in `tests/test_phase4_review.py`).
   The largest: alphabetic credentials could pass the token-shape

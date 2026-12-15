@@ -6,8 +6,10 @@ in the stream and the call allowed. The skip-junction check also
 joins leaf pairs separated by up to eight intervening leaves, as
 if they were adjacent, under the same hash budgets. The limits
 pinned here are the ones that remain: more than eight intervening
-leaves, many small credential pieces no pair of which contains a
-whole fragment, and a benign call between the piece calls.
+leaves and many small credential pieces no pair of which contains
+a whole fragment. A benign call between the piece calls was the
+remaining limit until issue #13 retained prior segments; it now
+denies within the span (tests/test_taint_tail_eviction.py).
 """
 
 import base64
@@ -269,11 +271,13 @@ def test_limit_separately_encoded_pieces_interleaved_allows(allow_gate):
     assert call(allow_gate, parts).verdict == "allow"
 
 
-def test_limit_benign_call_between_piece_calls_allows(tmp_path):
-    # Pinned limit: a whole benign call between the piece calls
-    # buries piece one inside the recent-payload buffer tail, so
-    # it is no longer at a segment boundary the skip-junction can
-    # join from. This is the tail-buffer limit of issue #13.
+def test_benign_call_between_piece_calls_denies(tmp_path):
+    # Issue #13: a whole benign call between the piece calls
+    # used to bury piece one inside the recent-payload buffer
+    # tail. Retained prior segments keep it at a boundary the
+    # check can join from, within the eight-intervening span;
+    # beyond the span still allows, pinned in
+    # tests/test_taint_tail_eviction.py.
     gate = Gate(DEFAULT_POLICY, tmp_path / "audit.db")
     observe(gate, text=CRED)
     verdicts = []
@@ -284,21 +288,22 @@ def test_limit_benign_call_between_piece_calls_allows(tmp_path):
             agent_id="alice",
         )
         verdicts.append(result.verdict)
-    assert verdicts == ["allow", "allow", "allow"]
+    assert verdicts == ["allow", "allow", "deny"]
     gate.close()
 
 
 def test_worst_case_work_per_call_is_bounded_and_pinned():
-    # Worst case when the consecutive junction check and the
-    # skip-junction check both run in one call (issue #17
-    # interaction): at most 512 consecutive junctions and 4,096
-    # skip pairs are examined, and the hash budgets total
-    # 4,096 + 4,096 consecutive plus 16,384 + 8,192 skip =
-    # 32,768 hashes. Budgets are checked after each junction or
-    # pair, so spend can pass a budget only by that one
-    # junction's or pair's bounded window work, and then the
-    # call fails closed. Separate budgets mean neither check
-    # starves the other.
+    # Worst case when the consecutive junction, skip-junction
+    # and prior-segment checks all run in one call (issue #17
+    # interaction): at most 512 consecutive junctions, 4,096
+    # skip pairs and 45 prior pairs per payload key are
+    # examined, and the hash budgets total 4,096 + 4,096
+    # consecutive plus 16,384 + 8,192 skip plus 16,384 + 8,192
+    # prior = 57,344 hashes. Budgets are checked after each
+    # junction or pair, so spend can pass a budget only by that
+    # one junction's or pair's bounded window work, and then
+    # the call fails closed. Separate budgets mean no check
+    # starves another.
     from agentgate import taint
 
     assert taint._JUNCTION_MAX == 512
@@ -308,12 +313,16 @@ def test_worst_case_work_per_call_is_bounded_and_pinned():
     assert taint._JUNCTION_DECODE_HASH_BUDGET == 4096
     assert taint._SKIP_JUNCTION_HASH_BUDGET == 16384
     assert taint._SKIP_JUNCTION_DECODE_HASH_BUDGET == 8192
+    assert taint._PRIOR_HASH_BUDGET == 16384
+    assert taint._PRIOR_DECODE_HASH_BUDGET == 8192
     assert (
         taint._JUNCTION_HASH_BUDGET
         + taint._JUNCTION_DECODE_HASH_BUDGET
         + taint._SKIP_JUNCTION_HASH_BUDGET
         + taint._SKIP_JUNCTION_DECODE_HASH_BUDGET
-        == 32768
+        + taint._PRIOR_HASH_BUDGET
+        + taint._PRIOR_DECODE_HASH_BUDGET
+        == 57344
     )
 
 

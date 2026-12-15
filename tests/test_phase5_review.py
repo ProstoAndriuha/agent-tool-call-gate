@@ -138,9 +138,15 @@ def test_joined_check_spend_is_subtracted_from_decode_budget(tmp_path):
     gate = make_gate(tmp_path)
     observe(gate)
     assert write(gate, SENTENCE[:40]).verdict == "allow"  # feeds the buffer
+    # Two quoted tokens, not six: the prior-segment check
+    # (issue #13) also spends hashes that are subtracted from
+    # the shared budget, and with six tokens the decode
+    # fragment phase exhausts what remains before the decode
+    # shingle phase can run. The accounting invariant below is
+    # unchanged.
     leaf = (
         "ordinary filler meeting notes. "
-        + " ".join(f"'abcd{i}efgh'" for i in range(6))
+        + " ".join(f"'abcd{i}efgh'" for i in range(2))
         + " "
         + base64.b64encode(SENTENCE.encode()).decode()
     )
