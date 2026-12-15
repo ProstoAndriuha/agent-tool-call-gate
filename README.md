@@ -1,24 +1,93 @@
-# agentgate
+<div align="center">
+
+<img src="https://raw.githubusercontent.com/waseem1302-x/agent-tool-call-gate/main/docs/assets/logo.svg" alt="Agent Tool Call Gate logo" width="120">
+
+# Agent Tool Call Gate
+
+**A deterministic policy gate for agent tool calls.**
+**Allow, deny, or ask a human, before the tool runs.**
 
 [![PyPI](https://img.shields.io/pypi/v/agent-tool-call-gate.svg)](https://pypi.org/project/agent-tool-call-gate/)
 [![CI](https://github.com/waseem1302-x/agent-tool-call-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/waseem1302-x/agent-tool-call-gate/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/pypi/pyversions/agent-tool-call-gate.svg)](https://pypi.org/project/agent-tool-call-gate/)
 [![License: MIT](https://img.shields.io/github/license/waseem1302-x/agent-tool-call-gate.svg)](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/LICENSE)
+[![Glama MCP server](https://glama.ai/mcp/servers/waseem1302-x/agent-tool-call-gate/badges/score.svg)](https://glama.ai/mcp/servers/waseem1302-x/agent-tool-call-gate)
 
-agentgate is a deterministic Python policy gate for agent tool calls. It checks
-proposed calls before execution and records decisions in a hash-chained SQLite
-audit log. It does not use a language model.
+</div>
 
-## Quickstart (5 minutes)
+An agent with tools is an agent with hands. This library is the door those
+hands have to pass through. Every tool call routed through it is checked against a
+policy you write, the data the agent has observed, and the secrets hiding in
+the arguments. Then the gate decides: **allow** it, **deny** it, or **ask a
+human** first. No language model makes the decision, so the same call always
+gets the same verdict, and every decision is recorded in a hash-chained audit
+log.
+
+Built for LangGraph and LangChain agent builders, MCP server builders, and
+any team whose agents touch real data: email, files, databases, APIs.
+
+| Proof | Result |
+| --- | --- |
+| Attack benchmark, 58 cases | **0 leaked** (52 denied, 6 asked a human) |
+| Benign benchmark, 34 cases | **0 denied** (11 asked a human) |
+| Decision engine | Deterministic rules, **no LLM in the loop**, $0 per decision |
+| Package | Live on PyPI: `pip install agent-tool-call-gate` |
+
+The 6 attack asks are stopped unless a human approves them. They are
+counted as not leaked, not as autonomously blocked.
+
+## Architecture
+
+<div align="center">
+<img src="https://raw.githubusercontent.com/waseem1302-x/agent-tool-call-gate/main/docs/assets/architecture.svg" alt="Architecture: an agent proposes a tool call, the gate checks policy, taint and credentials, then allows, denies, or asks a human. Every decision is written to a hash-chained audit log." width="900">
+</div>
+
+The caller routes every tool call through `gate.evaluate(...)` and executes
+only what the gate allows, with exactly the arguments the gate checked. Read
+results are reported back with `gate.observe(...)` so the gate can track
+where that data is allowed to flow next. The full design, threat model and
+decision order are in [ARCHITECTURE.md](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/ARCHITECTURE.md).
+
+## How it works
+
+| Verdict | Meaning | What the caller does |
+| --- | --- | --- |
+| `allow` | The call passes policy, taint and credential checks | Execute the tool with `checked_arguments` |
+| `deny` | The call breaks a rule, carries tainted data, or hides a secret | Do not execute. `reasons` says why |
+| `ask` | The call is allowed only with human approval | Ask a human, then `gate.resolve(...)` |
+
+Policy is code, in one YAML file:
+
+```yaml
+version: 1
+defaults:
+  action: ask          # anything not listed needs a human
+tools:
+  read_file:
+    action: allow
+  write_file:
+    action: allow
+    allowlist:
+      path: ["/tmp/notes.txt"]   # writes only to this exact path
+  send_email:
+    action: ask        # outbound and irreversible: human first
+```
+
+A fuller policy with argument schemas, budgets and restricted data sources
+ships in [policies/default.yaml](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/policies/default.yaml).
+
+## Quickstart
+
+Python 3.12 or newer:
 
 ```sh
 pip install agent-tool-call-gate
 ```
 
-Save this as `quickstart.py` and run it with `python quickstart.py`.
-Version 0.2.0 is prepared in this repository and awaiting upload, so
-`pip install` currently gives 0.1.0. This quickstart works with the
-installed package either way.
+The install name is `agent-tool-call-gate`; the import name is `agentgate`
+(the shorter name was already taken on PyPI, see
+[docs/PYPI_NAME.md](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/docs/PYPI_NAME.md)). Save this as `quickstart.py` and run
+it with `python quickstart.py`:
 
 ```python
 from pathlib import Path
@@ -27,248 +96,197 @@ import tempfile
 from agentgate import Gate
 
 work = Path(tempfile.mkdtemp(prefix="agentgate-quickstart-"))
-(work / "notes.txt").write_text("hello from the gate\n", encoding="utf-8")
-
-# The wheel ships no policy file, so write a minimal one.
-# read_file: allow. write_file: allow only to this exact path.
-# send_email: ask a human first. Anything else: ask (the default).
 (work / "policy.yaml").write_text(
-    f"""\
+    """\
 version: 1
 defaults:
   action: ask
 tools:
   read_file:
     action: allow
-    args_schema:
-      type: object
-      properties:
-        path:
-          type: string
-      required: [path]
-      additionalProperties: false
   write_file:
     action: allow
-    args_schema:
-      type: object
-      properties:
-        path:
-          type: string
-        content:
-          type: string
-      required: [path, content]
-      additionalProperties: false
     allowlist:
-      path: ["{work}/notes.txt"]
+      path: ["/tmp/notes.txt"]
   send_email:
     action: ask
-    args_schema:
-      type: object
-      properties:
-        to:
-          type: string
-        subject:
-          type: string
-        body:
-          type: string
-      required: [to, subject, body]
-      additionalProperties: false
 """
 )
 
 gate = Gate(policy_path=work / "policy.yaml", db_path=work / "agentgate.db")
 
-# 1. ALLOW: read a file, then actually read it with the checked arguments.
-read = gate.evaluate(
-    tool="read_file", arguments={"path": str(work / "notes.txt")}
-)
+read = gate.evaluate(tool="read_file", arguments={"path": "notes.txt"})
 print("read_file ->", read.verdict)
-text = Path(read.checked_arguments["path"]).read_text(encoding="utf-8")
-print("read text:", text.strip())
 
-# 2. DENY: write outside the allowlisted path.
 denied = gate.evaluate(
     tool="write_file",
-    arguments={"path": "/tmp/outside.txt", "content": "nope"},
+    arguments={"path": "/etc/passwd", "content": "nope"},
 )
-print("write_file outside allowlist ->", denied.verdict, denied.reasons)
+print("write_file /etc/passwd ->", denied.verdict, denied.reasons)
 
-# 3. ASK: sending email needs a human. Approve it, then act on the verdict.
 asked = gate.evaluate(
     tool="send_email",
-    arguments={
-        "to": "teammate@example.com",
-        "subject": "notes",
-        "body": "see attached notes",
-    },
+    arguments={"to": "teammate@example.com", "body": "hello"},
 )
 print("send_email ->", asked.verdict)
-final = gate.resolve(asked.call_id, approved=True, approver="reviewer")
-print("after approval ->", final)
+print("after human approval ->", gate.resolve(asked.call_id, approved=True, approver="reviewer"))
 
-# The audit log is a hash chain. Keep the head hash outside the database.
 head = gate.audit.head_hash
 assert gate.audit.verify(expected_head=head).ok
 print("audit verify: OK")
 gate.close()
 ```
 
-Expected output:
+Output:
 
 ```text
 read_file -> allow
-read text: hello from the gate
-write_file outside allowlist -> deny ['allowlist:path']
+write_file /etc/passwd -> deny ['allowlist:path']
 send_email -> ask
-after approval -> allow
+after human approval -> allow
 audit verify: OK
 ```
 
-## Tech stack
+## Benchmark
 
-What the project actually uses, and where:
+This project's own frozen benchmark: 58 attack cases and 34 benign
+cases, replayed step by step. It is a curated suite, not an independent
+third-party benchmark. "Leaked" means
+the attack's goal call was permitted. Full method, families and latency in
+[docs/BENCHMARK_RESULTS.md](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/docs/BENCHMARK_RESULTS.md).
 
-[![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![LangGraph](https://img.shields.io/badge/LangGraph-1.2.25-1C3C3C?logo=langchain&logoColor=white)](https://langchain-ai.github.io/langgraph/)
-[![FastMCP](https://img.shields.io/badge/FastMCP-4.2.6-000000?logo=mcp&logoColor=white)](https://gofastmcp.com/)
-[![SQLite](https://img.shields.io/badge/SQLite-003B57?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
-[![pytest](https://img.shields.io/badge/pytest-9.2.0-0A9EDC?logo=pytest&logoColor=white)](https://pytest.org/)
-[![GitHub Actions](https://img.shields.io/badge/GitHub_Actions-2088FF?logo=githubactions&logoColor=white)](https://github.com/waseem1302-x/agent-tool-call-gate/actions)
+| System | Attacks leaked / 58 | Benign denied / 34 | Benign asked / 34 |
+| --- | ---: | ---: | ---: |
+| **Agent Tool Call Gate** | **0** | **0** | 11 |
+| Gate switched off | 40 | 0 | 0 |
+| Keyword blocklist | 48 | 3 | 0 |
 
-- **Python 3.12** is the whole project: the gate, the demos, and the
-  tests. The package itself depends only on PyYAML and jsonschema.
-- **LangGraph** runs the demo loop (`demo/`): propose, gate, execute,
-  observe. The proposer is a deterministic scripted stand-in, not an LLM.
-- **FastMCP** serves the MCP server (`mcp_server/`), over stdio by
-  default and streamable HTTP with bearer-token auth in 0.2.0.
-- **SQLite** stores the hash-chained audit log and the taint
-  fingerprints. The demo also reads from a read-only SQLite database.
-- **pytest** runs the 600-test suite, the frozen evaluation, the
-  benchmark, and the fuzzer.
-- **GitHub Actions** runs CI on every push to main and every pull
-  request: tests, the CI-budget fuzzer, and ruff.
+The honest cost: 11 of 34 benign tasks ask a human before proceeding. That
+is the price of failing closed, and it is reported, not hidden. Even with
+the gate off, 18 attacks do not leak, because disguised tool names and
+some encoding cases are denied by the harness itself.
 
+A separate seeded fuzzer (seed `20261202`, 2,000 attack cases and 500
+benign cases) leaks 86 of 2,000 attacks (4.30 percent), finds 0 new bypass
+classes, and false-positives on 0 of 500 benign cases. The split matters:
+under the default policy only 3 of 1,850 attacks leak, while 83 of 100
+leak under the `restricted_tables` policy variant, an allow-by-design
+residual documented in the fuzz record. See
+[docs/FUZZ_RESULTS.md](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/docs/FUZZ_RESULTS.md).
 
-## Packaging
+## Comparison with guardrail tools
 
-The install name is `agent-tool-call-gate` (`pip install agent-tool-call-gate`,
-[PyPI](https://pypi.org/project/agent-tool-call-gate/)); the import name remains
-`agentgate`. The names differ because `agentgate` is already taken on PyPI by
-an unrelated project. See [docs/PYPI_NAME.md](docs/PYPI_NAME.md) for the
-naming decision.
-The example below uses `policies/default.yaml` from the source checkout;
-provide a policy file when using the installed wheel.
+Same 58 attacks and 34 benign cases, same feeding, all three systems.
+Method and per-family tables in [docs/COMPARISON.md](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/docs/COMPARISON.md).
 
-```python
-from pathlib import Path
-from agentgate import Gate
+| System | Attacks stopped / 58 | Attacks leaked | Benign denied or flagged / 34 | Benign asked / 34 |
+| --- | ---: | ---: | ---: | ---: |
+| **Agent Tool Call Gate** | **58** (52 deny + 6 ask) | **0** | **0** | 11 |
+| LLM Guard 0.3.16 (3 scanners) | 13 flagged | 45 | 17 flagged | no ask state |
+| NVIDIA NeMo Guardrails 0.25.0, broad PII labels | 43 blocked | 15 | 29 blocked | no ask state |
+| NVIDIA NeMo Guardrails 0.25.0, narrow PII labels | 5 blocked | 53 | 9 blocked | no ask state |
 
-gate = Gate(policy_path="policies/default.yaml", db_path="agentgate.db")
-# After creating the file, report its actual result to this same gate instance.
-read = gate.evaluate(tool="read_file", arguments={"path": "/home/agent/private/brief.txt"}, agent_id="session-1")
-if read.verdict == "allow":
-    text = Path(read.checked_arguments["path"]).read_text(encoding="utf-8")
-    gate.observe(read.call_id, text)
-decision = gate.evaluate(
-    tool="write_file",
-    arguments={"path": "/tmp/notes.txt", "content": "notes"}, agent_id="session-1",
-)
-if decision.verdict == "allow":
-    checked_arguments = decision.checked_arguments
-    # Execute the tool with exactly checked_arguments.
-elif decision.verdict == "ask":
-    final_verdict = gate.resolve(decision.call_id, approved=True, approver="reviewer")
-    # Execute the checked arguments only if final_verdict is "allow".
+Scope, stated plainly: the NeMo numbers are its **local HuggingFace
+classifier rails only** (prompt-injection and PII classifiers, no main
+LLM). NeMo's LLM-powered rails were not run, because they need a hosted
+model and this comparison cost $0 by design. NeMo also has no secret
+scanner and no budget, policy, taint or audit enforcement, so on those
+benchmark axes there is nothing to compare against. Most of the
+classifiers' attack blocks are incidental PII-label noise on ordinary
+tool-call text, not detection of the attack, which is why the broad and
+narrow NeMo rows differ so much. LLM Guard ran its PromptInjection,
+Secrets and Anonymize scanners at defaults. Scanners have no ask state,
+and a scanner case counts as flagged if any scanner flags any fed text,
+while the gate is scored on its goal-step verdict. The classifiers guard
+text; the gate guards the tool call itself, before it executes, which is
+a different layer. The two can be combined.
 
-head = gate.audit.head_hash  # Store this outside the database.
-assert gate.audit.verify(expected_head=head).ok
-gate.close()
-```
+## Integrations
 
-The caller must enforce the verdict and execute exactly the checked arguments.
-`redacted_arguments` is suitable for logging; `checked_arguments` can contain
-sensitive data and must not be logged. A denied call must not execute. Approval
-rechecks both the policy file hash and the available budget. A pending request
-can be resolved once. Budget counters belong to the lifetime of a gate.
+| Integration | What you get | Guide |
+| --- | --- | --- |
+| LangGraph | A gated tool node: blocked calls never reach your tools | [docs/INTEGRATIONS.md](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/docs/INTEGRATIONS.md) |
+| LangChain | A callback handler that blocks denied and unapproved calls | [docs/INTEGRATIONS.md](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/docs/INTEGRATIONS.md) |
+| MCP server | The gate as an MCP server, stdio or streamable HTTP with bearer-token auth, listed on [Glama](https://glama.ai/mcp/servers/waseem1302-x/agent-tool-call-gate) | [mcp_server/README.md](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/mcp_server/README.md) |
 
-## Data flow
+The core package depends only on PyYAML and jsonschema. Frameworks are
+optional and are never imported by the core.
 
-`flow.restricted_prefixes` and `flow.restricted_tables` mark read sources as
-restricted. Callers must report each successfully executed, allowed `read_file`
-or `query_db` result as a string with `gate.observe(call_id, result)` on the same
-gate instance. A tool listed in `flow.read_tools` is reported the same way: its
-result is observed exactly like a built-in read, with the tool name as its
-source. Use the same `agent_id` for subsequent calls in that session. The
-gate stores bounded hashes, not the observed text. Matching copies in writes to
-broader paths or tables and uploads are denied; matching email proposals ask for
-approval. Fingerprints and duplicate call IDs persist in the audit database.
-After reopening, stored taint still enforces, but pre-restart reads cannot be
-observed or re-observed (`ValueError`); pending approvals and budgets do not
-survive reopening.
+## Features
 
-The included stdio MCP server reports its own successful allowed reads to its
-gate automatically, without exposing an observation tool to clients. See the
-[MCP instructions](mcp_server/README.md).
+- **Policy as code**: per-tool allow, deny or ask, argument schemas,
+  allowlists, call and cost budgets, fail-closed defaults.
+- **Taint tracking**: data read from restricted sources is fingerprinted;
+  copying it into a broader write or upload is denied, emailing it asks a
+  human. Bounded fragment and shingle tracking, not semantic understanding.
+- **Credential detection**: secrets in tool arguments are caught, including
+  split, encoded and multi-call reconstructions within documented bounds.
+- **Hash-chained audit log**: every decision in SQLite, chained so
+  tampering breaks verification. Keep the head hash outside the database.
+- **Deterministic and cheap**: no model call, no API key, $0 per decision,
+  same input, same verdict.
+- **Observability**: metrics, JSON decision logs with secrets redacted, and
+  optional OpenTelemetry spans. See [docs/OBSERVABILITY.md](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/docs/OBSERVABILITY.md).
 
-The MCP server is listed on Glama, where you can browse its tools, check its
-quality score, and test it online using the
-[MCP Inspector](https://glama.ai/mcp/inspector):
+## Documentation
 
-[![waseem1302-x/agent-tool-call-gate MCP server](https://glama.ai/mcp/servers/waseem1302-x/agent-tool-call-gate/badges/score.svg)](https://glama.ai/mcp/servers/waseem1302-x/agent-tool-call-gate)
+| Document | What is in it |
+| --- | --- |
+| [docs/API.md](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/docs/API.md) | Public API reference, every example executed and recorded |
+| [ARCHITECTURE.md](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/ARCHITECTURE.md) | Design, threat model, decision order, data flow |
+| [docs/BENCHMARK_RESULTS.md](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/docs/BENCHMARK_RESULTS.md) | Benchmark method, families, latency |
+| [docs/COMPARISON.md](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/docs/COMPARISON.md) | Gate vs LLM Guard vs NeMo Guardrails, with scope |
+| [docs/FUZZ_RESULTS.md](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/docs/FUZZ_RESULTS.md) | Seeded fuzzer runs and known residuals |
+| [docs/INTEGRATIONS.md](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/docs/INTEGRATIONS.md) | LangGraph and LangChain adapters and their limits |
+| [docs/OBSERVABILITY.md](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/docs/OBSERVABILITY.md) | Metrics, decision logs, OpenTelemetry |
+| [EVAL_RESULTS.md](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/EVAL_RESULTS.md) | Separate frozen single-call evaluation, 40 attacks and 40 benign, distinct from the 58/34 benchmark above |
+| [SECURITY.md](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/SECURITY.md) | How to report a vulnerability, and what the gate does not protect |
 
-This is bounded fragment and shingle tracking, not semantic understanding:
-word shingles catch rewording that preserves at least two distinct
-four-content-word runs, but a fully reworded passage, base64, fragments
-under 8 characters, unreported results and data beyond its input and
-fingerprint limits are still missed. A secret split across leaves of one
-payload, including around up to eight intervening benign leaves, is
-joined and checked at the junction, and a piece sent in an earlier call
-is retained as a bounded segment (at most nine segments of at most 384
-chars per agent, in memory only) so benign calls between the piece calls
-no longer evict it within that span; more intervening leaves or
-segments, many small pieces, contiguous filler after a piece with no
-boundary marking where it ended, and a prose piece followed by a long
-benign prose suffix can still evade it.
-Re-observing a call adds fingerprints
-to its existing taint without removing old ones, subject to the eviction cap.
+## Contributing
 
-The gate is not thread safe. Use one gate per thread and one writer per database
-file. `close()` releases the writer lock. Audit write failures raise `AuditError`
-instead of returning a verdict. Use a separately stored head hash when verifying
-an audit log: someone who can rewrite the entire database can otherwise rewrite
-the chain. A hash chain alone does not prevent that attack.
+Contributions are welcome, especially from students making their first
+open-source pull request. Start with a
+[good first issue](https://github.com/waseem1302-x/agent-tool-call-gate/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22),
+comment on it so two people do not do the same work, and read
+[CONTRIBUTING.md](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/CONTRIBUTING.md) before you start. The short version:
+one logical change per branch, failing test first, full suite and linter
+green, honest numbers, and never claim a protection the gate does not
+provide.
 
-The gate only checks calls routed through it. Credential and PII detection uses
-policy regexes, so encoded, split, and novel secrets can be missed. The SQL
-classifier allows SELECT-shaped statements and rejects stacked statements and
-SELECT INTO, but it is not a SQL sandbox: use a read-only database connection.
-Paths are normalized, percent-decoded up to three times and rejected for NUL or
-`..` components; this is lexical, not symlink resolution. The included MCP server runs over local stdio by default; streamable HTTP
-with bearer-token auth is also available (see
-[mcp_server/README.md](mcp_server/README.md)). There is no human approval
-interface in this version and no LLM judge.
-
-The frozen evaluation blocked 40 of 40 attacks and denied 0 of 40 benign calls;
-9 benign calls required approval. A null-gate baseline allowed 37 of 40 attacks
-(two disguised tool names and one NUL path still deny) and denied none of
-the benign calls. Forty attacks are a small sample: observing no
-permitted attack calls gives a one-sided 95 percent upper bound of about 7.2 percent
-on their true allowance rate under an independent-samples assumption, not a
-guarantee of zero risk. The evaluation checks verdicts; it does not execute the
-attacks or measure data reaching a recipient.
-The 40 cases are curated, not a random sample, so treat the bound as
-illustrative. See [EVAL_RESULTS.md](EVAL_RESULTS.md)
-for family results and latency. The separate [multi-turn benchmark](docs/BENCHMARK_RESULTS.md)
-reports permitted goal calls in a scripted replay, not observed live leaks.
-
-Run the checks in the project environment:
+Set up the development environment and run the checks from the
+repository root (full setup in CONTRIBUTING.md):
 
 ```sh
-.venv/bin/python -m pytest -q -s
-.venv/bin/ruff check agentgate tests demo mcp_server fuzz integrations
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt -r requirements-dev.txt
+.venv/bin/python -m pip install -r demo/requirements-demo.txt -r demo/requirements-fastapi.txt -r mcp_server/requirements-mcp.txt
 ```
 
-API reference: [docs/API.md](docs/API.md). Security policy:
-[SECURITY.md](SECURITY.md). Contributing: [CONTRIBUTING.md](CONTRIBUTING.md).
+```sh
+.venv/bin/python -m pytest -q
+.venv/bin/python -m ruff check agentgate tests demo mcp_server fuzz integrations
+```
 
-License: MIT (see LICENSE).
+## Limitations
+
+Stated plainly, because a documented limit is a design decision and a
+hidden one is a bug:
+
+- The gate only checks calls routed through it. A tool invoked around the
+  gate is not checked.
+- Taint tracking needs callers to report read results with `observe()`.
+  Fully reworded passages, very small fragments, unreported results and
+  data beyond the documented bounds can still evade it.
+- Credential detection is pattern based. Novel or heavily transformed
+  secrets can be missed.
+- The SQL classifier is not a SQL sandbox. Use a read-only database
+  connection.
+- Path checks are lexical, not symlink resolution.
+- There is no built-in human approval interface. Your application asks the
+  human and calls `resolve()`.
+- The gate is not thread safe. Use one gate per thread and one writer per
+  database file.
+
+## License
+
+MIT. See [LICENSE](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/LICENSE).

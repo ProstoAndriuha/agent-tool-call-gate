@@ -4,11 +4,18 @@ All notable changes to agent-tool-call-gate. Every number below is measured
 in this repository, not estimated. See `docs/BENCHMARK_RESULTS.md` and
 `docs/FUZZ_RESULTS.md` for the full records.
 
-## 0.2.0 - Unreleased
+## Unreleased
 
-Prepared release. Not yet on PyPI: the upload happens from the maintainer's
-laptop with twine. `pip install agent-tool-call-gate` still installs 0.1.0
-until then.
+### Changed
+
+- README rewritten in a scannable order with a logo, an architecture
+  diagram, benchmark and comparison tables, and a verified quickstart.
+  The stale "0.2.0 awaiting upload" claim is removed: 0.2.0 is live on
+  PyPI.
+
+## 0.2.0 - 2026-12-03
+
+Released on PyPI. `pip install agent-tool-call-gate` installs 0.2.0.
 
 ### Added
 
