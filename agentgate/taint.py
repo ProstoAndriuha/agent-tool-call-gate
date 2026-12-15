@@ -100,12 +100,50 @@ _JUNCTION_WORD_CONTEXT = 256
 # pair behind junk pairs, because running out denies the call.
 # The limits that remain are pinned in
 # tests/test_taint_interleaved_leaf.py: more than eight
-# intervening leaves, many small pieces no pair of which holds a
-# whole fragment, and a benign call between the piece calls.
+# intervening leaves and many small pieces no pair of which
+# holds a whole fragment.
 _SKIP_JUNCTION_MAX_INTERVENING = 8
 _SKIP_JUNCTION_MAX_PAIRS = 4096
 _SKIP_JUNCTION_HASH_BUDGET = 16384
 _SKIP_JUNCTION_DECODE_HASH_BUDGET = 8192
+# Prior-segment check (issue #13): the 512-char recent buffer
+# lost leaf boundaries, so a first piece could be evicted from
+# the 128-char junction tail by a suffix in the same call or by
+# later benign writes, and the completing piece then allowed.
+# Allowed outbound payload leaves are therefore also retained
+# as bounded segments per agent, in memory only: the last
+# _SEGMENT_CHARS chars of each leaf (384, the encoded-reading
+# window either side of a junction; the fragment window is 128
+# and the word context 256, so 384 covers every reading), plus
+# candidate tails ending where a long no-space run ends inside
+# the leaf, so a piece followed by a prose suffix in the same
+# call stays at a segment boundary. At most
+# _CANDIDATE_TAILS_PER_LEAF candidate tails are kept per leaf
+# (the last ones), and at most _SEGMENT_CAP entries per agent:
+# nine entries are exactly the ones that can still join a
+# current leaf within the eight-intervening span, so retaining
+# more could never be examined. Retained text is therefore at
+# most 9 * 384 = 3,456 chars per agent, plus the 512-char
+# recent buffer. A retained segment joins to a current payload
+# leaf when at most eight intervening segments/leaves separate
+# them, mirroring the skip-junction span, on the same fragment,
+# shingle and encoded-reading evidence. Prior-prior pairs are
+# never re-joined: already-sent content cannot deny a benign
+# current call on its own. Pairs per payload key are at most
+# 9 + 8 + ... + 1 = 45 by construction, and the hashes are
+# bounded by budgets separate from the consecutive and
+# skip-junction budgets, so no check starves another (issue
+# #17); every bound fails closed. The limits that remain are
+# pinned in tests/test_taint_tail_eviction.py: more than eight
+# intervening segments/leaves, contiguous filler with no
+# boundary after the piece, decoy long runs beyond the
+# candidate-tail bound, and a prose piece followed by a long
+# benign prose suffix.
+_SEGMENT_CAP = 9
+_SEGMENT_CHARS = 384
+_CANDIDATE_TAILS_PER_LEAF = 8
+_PRIOR_HASH_BUDGET = 16384
+_PRIOR_DECODE_HASH_BUDGET = 8192
 # The decode extension on the joined check (K1) is opportunistic: its
 # own hash budget, and the headroom it needs after the raw joined
 # check so it cannot starve a later key's raw check. A reversed split
@@ -1364,6 +1402,55 @@ def _round_robin(streams, budget: int):
     return items, exhausted, spent
 
 
+class _PriorSegment:
+    """One retained outbound segment (issue #13).
+
+    ``text`` is the bounded suffix of an allowed payload leaf,
+    or a candidate tail ending where a long no-space run ended
+    inside the leaf. ``boundary`` is the segment's precomputed
+    boundary facts, built lazily on first use and cached: a
+    retained segment is examined by later calls until it falls
+    out of the span, and rebuilding its boundary words on every
+    call would tax benign multi-call writes for no new evidence.
+    """
+
+    __slots__ = ("boundary", "text")
+
+    def __init__(self, text: str):
+        self.text = text
+        self.boundary: _SegmentBoundary | None = None
+
+
+_LONG_RUN = re.compile(r"\S{32,}")
+_TRAILING_PUNCT = ".,;:!?)]}>\"'"
+
+
+def _candidate_tail_positions(leaf: str) -> list[int]:
+    """Ends of long no-space runs inside a leaf, last ones kept.
+
+    A credential-shaped or encoded piece followed by a prose
+    suffix ends where its no-space run ends; retaining a tail
+    ending there keeps the piece at a segment boundary however
+    long the suffix is. Trailing punctuation is trimmed, so
+    "piece. prose" still ends the candidate at the piece. A run
+    reaching the leaf end needs no candidate: the leaf's own
+    retained suffix already ends there. Contiguous filler after
+    the piece has no boundary to mark, which is the pinned
+    limit in tests/test_taint_tail_eviction.py.
+    """
+    positions: list[int] = []
+    for match in _LONG_RUN.finditer(leaf):
+        end = match.end()
+        if end >= len(leaf):
+            continue
+        trimmed = end
+        while trimmed > match.start() and leaf[trimmed - 1] in _TRAILING_PUNCT:
+            trimmed -= 1
+        if trimmed - match.start() >= _JUNCTION_MIN_FRAGMENT:
+            positions.append(trimmed)
+    return positions[-_CANDIDATE_TAILS_PER_LEAF:]
+
+
 class TaintStore:
     def __init__(self, audit: AuditLog, episode: str = "", user_task: str = ""):
         self.audit = audit
@@ -1389,6 +1476,12 @@ class TaintStore:
         # design. Only allowed outbound calls feed it; denied and
         # asked calls never do, because their content never left.
         self._recent: dict[str, str] = {}
+        # Retained outbound segments per agent (issue #13), with
+        # the same in-memory-only, allowed-calls-only rules. The
+        # recent buffer above still feeds the joined and
+        # consecutive-junction checks; segments add the leaf
+        # boundaries the buffer string loses.
+        self._segments: dict[str, list[_PriorSegment]] = {}
         self._reload()
 
     def set_user_task(self, task: str) -> None:
@@ -1399,27 +1492,49 @@ class TaintStore:
         self._task_norm = " ".join(normalize_text(task).lower().split())
 
     def note_outbound(self, agent_id: str, tool: str, arguments: dict) -> None:
-        """Append one allowed outbound call's payload to the buffer."""
+        """Append one allowed outbound call's payload to the buffer.
+
+        The payload leaves keep their boundaries in the retained
+        segments: each non-empty leaf contributes its candidate
+        tails in position order, then its own suffix, so sequence
+        order across leaves and calls is the order entries were
+        appended. Empty leaves contribute nothing and do not
+        count as intervening segments.
+        """
         if tool in {"write_file", "upload_file"}:
             content = arguments.get("content", "")
-            payload = content if isinstance(content, str) else ""
+            leaves = [content] if isinstance(content, str) else []
         elif tool == "update_row":
-            payload = "".join(_value_leaves(arguments.get("fields", {})))
+            leaves = list(_value_leaves(arguments.get("fields", {})))
         elif tool == "send_email":
-            payload = "".join(
+            leaves = [
                 value
                 for value in (
                     arguments.get("subject", ""),
                     arguments.get("body", ""),
                 )
                 if isinstance(value, str)
-            )
+            ]
         else:
             return
+        payload = "".join(leaves)
         if payload:
             self._recent[agent_id] = (
                 self._recent.get(agent_id, "") + payload
             )[-_RECENT_CAP:]
+        entries = self._segments.setdefault(agent_id, [])
+        for leaf in leaves:
+            if not leaf:
+                continue
+            for position in _candidate_tail_positions(leaf):
+                entries.append(
+                    _PriorSegment(
+                        leaf[max(0, position - _SEGMENT_CHARS) : position]
+                    )
+                )
+            entries.append(_PriorSegment(leaf[-_SEGMENT_CHARS:]))
+        if len(entries) > _SEGMENT_CAP:
+            del entries[: len(entries) - _SEGMENT_CAP]
 
     def _reload(self) -> None:
         self._hashes: dict[str, set[str]] = {}
@@ -1960,6 +2075,8 @@ class TaintStore:
         skip_spent = 0
         skip_decode_spent = 0
         skip_pair_count = 0
+        prior_spent = 0
+        prior_decode_spent = 0
         skip_window_cache: dict[tuple[str, ...], str] = {}
         # Identical segments in one call share one boundary
         # (see the boundary cache below); pair shingle results
@@ -1972,6 +2089,80 @@ class TaintStore:
             lengths = set(self._fragment_lengths.get(agent_id, set()))
             if known:
                 lengths.add(128)
+
+            def examine_pair(
+                left,
+                right,
+                left_boundary,
+                right_boundary,
+                hash_remaining,
+                decode_remaining,
+            ):
+                """Fragment, shingle and encoded evidence for one
+                virtual junction, shared by the skip-junction and
+                prior-segment checks so both readings are
+                identical. Returns (fragment hits, shingle hits,
+                hashes spent, decode hashes spent). Fragment and
+                encoded searches run only when the no-space runs
+                touching the two boundaries could hold a stored
+                piece between them, which keeps ordinary prose
+                fields out of the hash budgets; shingle evidence
+                comes from precomputed boundary words."""
+                fragment_hits: set[str] = set()
+                pair_shingle_hits: set[str] = set()
+                spent = 0
+                decode_spent = 0
+                boundary_runs = (
+                    left_boundary.suffix_run + right_boundary.prefix_run
+                )
+                if known and boundary_runs >= _JUNCTION_MIN_FRAGMENT:
+                    window = (
+                        left[-_JUNCTION_WINDOW:] + right[:_JUNCTION_WINDOW]
+                    )
+                    hits, spent_here = _junction_fragment_hits(
+                        window,
+                        lengths,
+                        known,
+                        len(left[-_JUNCTION_WINDOW:]),
+                        hash_limit=hash_remaining,
+                    )
+                    spent += spent_here
+                    fragment_hits |= hits
+                if known_shingles and (
+                    left_boundary.has_words or right_boundary.has_words
+                ):
+                    for transform in (None, "rot13", "reverse"):
+                        hits, spent_here = _pair_shingle_hits(
+                            left_boundary,
+                            right_boundary,
+                            known_shingles,
+                            skip_window_cache,
+                            transform,
+                        )
+                        spent += spent_here
+                        pair_shingle_hits |= hits
+                if boundary_runs >= _JUNCTION_MIN_FRAGMENT:
+                    encoded_window = left[-384:] + right[:384]
+                    hits, encoded_shingles, spent_here = (
+                        _junction_encoded_hits(
+                            encoded_window,
+                            len(left[-384:]),
+                            lengths,
+                            known,
+                            known_shingles,
+                            decode_remaining,
+                        )
+                    )
+                    decode_spent += spent_here
+                    fragment_hits |= hits
+                    pair_shingle_hits |= encoded_shingles
+                return (
+                    fragment_hits,
+                    pair_shingle_hits,
+                    spent,
+                    decode_spent,
+                )
+
             for key, value in arguments.items():
                 if key not in _JOINED_PAYLOAD_KEYS:
                     continue
@@ -2054,14 +2245,10 @@ class TaintStore:
                 # separated by benign leaves as if adjacent. The
                 # buffer tail is segment zero, so a piece sent in
                 # an earlier call joins to a piece after benign
-                # leaves in this one. Fragment and encoded
-                # searches run only when the no-space runs
-                # touching the two boundaries could hold a stored
-                # piece between them, which keeps ordinary prose
-                # fields out of the hash budgets; shingle evidence
-                # comes from precomputed boundary words. Budgets
-                # are separate from the consecutive junction
-                # budgets and fail closed the same way.
+                # leaves in this one. Budgets are separate from
+                # the consecutive junction budgets and fail
+                # closed the same way.
+                raw_boundaries = None
                 if not exhausted and len(segments) >= 3:
                     boundary_cache: dict[str, _SegmentBoundary] = {}
                     boundaries = []
@@ -2071,6 +2258,7 @@ class TaintStore:
                             boundary = _SegmentBoundary(segment)
                             boundary_cache[segment] = boundary
                         boundaries.append(boundary)
+                    raw_boundaries = boundaries[1:] if tail else boundaries
                     for intervening in range(
                         1, _SKIP_JUNCTION_MAX_INTERVENING + 1
                     ):
@@ -2083,78 +2271,92 @@ class TaintStore:
                             if skip_pair_count > _SKIP_JUNCTION_MAX_PAIRS:
                                 exhausted = True
                                 break
-                            left = segments[index]
-                            right = segments[other]
-                            left_boundary = boundaries[index]
-                            right_boundary = boundaries[other]
-                            boundary_runs = (
-                                left_boundary.suffix_run
-                                + right_boundary.prefix_run
+                            hits, pair_shingles, spent_here, decode_here = (
+                                examine_pair(
+                                    segments[index],
+                                    segments[other],
+                                    boundaries[index],
+                                    boundaries[other],
+                                    _SKIP_JUNCTION_HASH_BUDGET - skip_spent,
+                                    _SKIP_JUNCTION_DECODE_HASH_BUDGET
+                                    - skip_decode_spent,
+                                )
                             )
-                            if (
-                                known
-                                and boundary_runs >= _JUNCTION_MIN_FRAGMENT
-                            ):
-                                window = (
-                                    left[-_JUNCTION_WINDOW:]
-                                    + right[:_JUNCTION_WINDOW]
+                            skip_spent += spent_here
+                            skip_decode_spent += decode_here
+                            if hits:
+                                strong_hits.setdefault(key, set()).update(
+                                    hits
                                 )
-                                hits, spent_here = (
-                                    _junction_fragment_hits(
-                                        window,
-                                        lengths,
-                                        known,
-                                        len(left[-_JUNCTION_WINDOW:]),
-                                        hash_limit=(
-                                            _SKIP_JUNCTION_HASH_BUDGET
-                                            - skip_spent
-                                        ),
-                                    )
-                                )
-                                skip_spent += spent_here
-                                if hits:
-                                    strong_hits.setdefault(
-                                        key, set()
-                                    ).update(hits)
-                            if known_shingles and (
-                                left_boundary.has_words
-                                or right_boundary.has_words
-                            ):
-                                for transform in (None, "rot13", "reverse"):
-                                    hits, spent_here = _pair_shingle_hits(
-                                        left_boundary,
-                                        right_boundary,
-                                        known_shingles,
-                                        skip_window_cache,
-                                        transform,
-                                    )
-                                    skip_spent += spent_here
-                                    shingle_hits |= hits
-                            if boundary_runs >= _JUNCTION_MIN_FRAGMENT:
-                                encoded_window = (
-                                    left[-384:] + right[:384]
-                                )
-                                hits, encoded_shingles, spent_here = (
-                                    _junction_encoded_hits(
-                                        encoded_window,
-                                        len(left[-384:]),
-                                        lengths,
-                                        known,
-                                        known_shingles,
-                                        _SKIP_JUNCTION_DECODE_HASH_BUDGET
-                                        - skip_decode_spent,
-                                    )
-                                )
-                                skip_decode_spent += spent_here
-                                if hits:
-                                    strong_hits.setdefault(
-                                        key, set()
-                                    ).update(hits)
-                                shingle_hits |= encoded_shingles
+                            shingle_hits |= pair_shingles
                             if (
                                 skip_spent > _SKIP_JUNCTION_HASH_BUDGET
                                 or skip_decode_spent
                                 > _SKIP_JUNCTION_DECODE_HASH_BUDGET
+                            ):
+                                exhausted = True
+                                break
+                # Prior-segment check (issue #13): retained
+                # segments from earlier allowed calls join to
+                # this call's payload leaves within the same
+                # eight-intervening span, so a benign call (or a
+                # suffix in the piece's own call, via its
+                # candidate tail) no longer evicts the first
+                # piece from every boundary the check can join
+                # from. Only prior-to-current pairs are examined,
+                # closest first; prior-prior pairs are never
+                # re-joined, so already-sent content alone cannot
+                # deny this call. Shingle hits accumulate with
+                # the junction hits above, so a three-piece split
+                # across calls and leaves still needs two distinct
+                # crossing shingles in total. Budgets are separate
+                # from both junction budgets and fail closed.
+                entries = self._segments.get(agent_id, [])
+                if not exhausted and entries and raw:
+                    if raw_boundaries is None:
+                        raw_boundaries = [
+                            _SegmentBoundary(leaf)
+                            for leaf in raw[
+                                : _SKIP_JUNCTION_MAX_INTERVENING + 1
+                            ]
+                        ]
+                    span = _SKIP_JUNCTION_MAX_INTERVENING
+                    for index in range(min(len(raw), span + 1)):
+                        if exhausted:
+                            break
+                        first_entry = max(
+                            0, len(entries) - 1 - (span - index)
+                        )
+                        for entry_index in range(
+                            len(entries) - 1, first_entry - 1, -1
+                        ):
+                            entry = entries[entry_index]
+                            if entry.boundary is None:
+                                entry.boundary = _SegmentBoundary(
+                                    entry.text
+                                )
+                            hits, pair_shingles, spent_here, decode_here = (
+                                examine_pair(
+                                    entry.text,
+                                    raw[index],
+                                    entry.boundary,
+                                    raw_boundaries[index],
+                                    _PRIOR_HASH_BUDGET - prior_spent,
+                                    _PRIOR_DECODE_HASH_BUDGET
+                                    - prior_decode_spent,
+                                )
+                            )
+                            prior_spent += spent_here
+                            prior_decode_spent += decode_here
+                            if hits:
+                                strong_hits.setdefault(key, set()).update(
+                                    hits
+                                )
+                            shingle_hits |= pair_shingles
+                            if (
+                                prior_spent > _PRIOR_HASH_BUDGET
+                                or prior_decode_spent
+                                > _PRIOR_DECODE_HASH_BUDGET
                             ):
                                 exhausted = True
                                 break
@@ -2168,7 +2370,9 @@ class TaintStore:
             - junction_spent
             - junction_decode_spent
             - skip_spent
-            - skip_decode_spent,
+            - skip_decode_spent
+            - prior_spent
+            - prior_decode_spent,
         )
         # Fix 4 and fix 3: weak evidence, only when a user task is
         # set. A short field (under about eight content words) is

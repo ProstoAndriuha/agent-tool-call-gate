@@ -258,7 +258,9 @@ deterministic mechanisms on top of that baseline, all without a model:
 cross-chunk detection joins the agent's recent outbound payload stream
 (in memory only, payload leaves only, capped at 512 chars) to the
 current call's leaves and counts only junction-spanning evidence, so a
-secret split across calls is denied on the call that completes it;
+secret split across calls is denied on the call that completes it, and
+retained prior segments (issue #13, below) keep an earlier piece at a
+joinable boundary across benign calls;
 decode-and-check adds base64, hex, ROT13, and reverse readings (singles
 plus ordered pairs) to credential scanning, risk scoring, redaction,
 and a separate taint decode phase, so an encoded secret or credential
@@ -278,21 +280,46 @@ so a piece sent in an earlier call joins to a piece after benign
 leaves in the current call. Work is bounded: at most 4,096 pairs per
 call, 16,384 raw hashes and 8,192 encoded-reading hashes in budgets
 separate from the consecutive junction budgets, and every bound
-fails closed rather than passing unchecked pairs. Worst case for
-one call when both checks run: at most 512 consecutive junctions
-and 4,096 skip pairs examined, and hash budgets totalling
-4,096 + 4,096 consecutive plus 16,384 + 8,192 skip = 32,768
-hashes; budgets are checked after each junction or pair, so
-spend passes a budget only by that one junction's or pair's
-bounded window work before the call fails closed. Separate
-budgets mean neither check starves the other (issue #17). Fragment and
+fails closed rather than passing unchecked pairs. Fragment and
 encoded searches run only when the no-space runs touching the two
-leaf boundaries could hold a stored piece between them. The limits
-that remain are pinned by tests: more than eight intervening
-leaves, many small pieces no pair of which holds a whole fragment
-or shingle, separately encoded pieces, pieces in different payload
-keys, and a benign call between the piece calls, which buries the
-first piece inside the buffer tail.
+leaf boundaries could hold a stored piece between them.
+
+The prior-segment check (issue #13) closes the tail-eviction path
+the buffer string left open: a suffix in the piece's own call or
+later benign writes could push the first piece out of the 128-char
+junction tail, and the completing piece then allowed. Allowed
+outbound payload leaves are retained as bounded segments per agent,
+in memory only and never fed by denied or asked calls: the last 384
+chars of each leaf (the encoded-reading window; the fragment window
+is 128 and the word context 256), plus candidate tails ending where
+a long no-space run of at least 32 chars ends inside the leaf, at
+most eight per leaf, so a credential-shaped or encoded piece
+followed by a prose suffix stays at a segment boundary. At most
+nine entries are retained per agent, exactly the entries that can
+still join a current leaf within the eight-intervening span, so
+retained text is at most 9 x 384 = 3,456 chars per agent plus the
+512-char recent buffer. A retained segment joins to a current
+payload leaf when at most eight intervening segments/leaves
+separate them, on the same fragment, shingle and encoded-reading
+evidence; prior-prior pairs are never re-joined, so already-sent
+content alone cannot deny a benign current call. Pairs per payload
+key are at most 45 by construction, under hash budgets (16,384 raw,
+8,192 encoded) separate from both junction budgets. Worst case for
+one call when all three checks run: at most 512 consecutive
+junctions, 4,096 skip pairs and 45 prior pairs per payload key
+examined, and hash budgets totalling 4,096 + 4,096 consecutive plus
+16,384 + 8,192 skip plus 16,384 + 8,192 prior = 57,344 hashes;
+budgets are checked after each junction or pair, so spend passes a
+budget only by that one junction's or pair's bounded window work
+before the call fails closed. Separate budgets mean no check
+starves another (issue #17). The limits that remain are pinned by
+tests: more than eight intervening leaves or segments, many small
+pieces no pair of which holds a whole fragment or shingle,
+separately encoded pieces, pieces in different payload keys,
+contiguous filler after a piece with no boundary marking where it
+ended, decoy long runs beyond the candidate-tail bound, and a prose
+piece followed by a long benign prose suffix. Retained segments do
+not persist across reopening, by design, like the recent buffer.
 
 ### Normalization
 
