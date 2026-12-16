@@ -122,7 +122,11 @@ def query_read_only(db_path: Path, sql: str) -> list[list[Any]]:
 
 
 def response_for(decision: Decision) -> dict[str, Any]:
-    return {"verdict": decision.verdict, "reasons": decision.reasons}
+    return {
+        "verdict": decision.verdict,
+        "reasons": decision.reasons,
+        "remedies": decision.remedies,
+    }
 
 
 def build_server(workspace: Path, gate: Gate, approve_local_email: bool) -> FastMCP:

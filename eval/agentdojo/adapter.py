@@ -324,6 +324,11 @@ class GatedToolsExecutor(ToolsExecutor):
                     )
                 else:
                     error_text = f"{DENY_ERROR_PREFIX}: {first}"
+                # Remedy-bearing refusal: name the route that clears
+                # the block so the model does not retry the identical
+                # call. Remedies carry no argument values.
+                if decision.remedies:
+                    error_text += " Next step: " + " ".join(decision.remedies)
                 tool_call_results.append(
                     ChatToolResultMessage(
                         role="tool",

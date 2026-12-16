@@ -27,3 +27,7 @@ class Decision:
     policy_hash: str
     budget_snapshot: dict[str, int]
     checked_arguments: dict[str, Any]
+    # Bounded next-action strings for a deny or ask, derived from the
+    # reason codes and the policy only. They never echo argument
+    # values, tainted content, or credential material. Empty on allow.
+    remedies: list[str] = field(default_factory=list)

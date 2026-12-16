@@ -6,7 +6,11 @@ class GateBlockedError(Exception):
 
     def __init__(self, decision):
         self.decision = decision
-        super().__init__(f"Gate denied {decision.tool}: {', '.join(decision.reasons)}")
+        message = f"Gate denied {decision.tool}: {', '.join(decision.reasons)}"
+        remedies = getattr(decision, "remedies", [])
+        if remedies:
+            message += " Next step: " + " ".join(remedies)
+        super().__init__(message)
 
 
 class GateApprovalRequiredError(Exception):

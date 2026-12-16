@@ -264,6 +264,12 @@ The single output of the gate. Fields:
 - `budget_snapshot`: budget counters at decision time.
 - `checked_arguments`: the arguments that were checked. Execute
   these, exactly.
+- `remedies`: bounded next-action strings for a `deny` or `ask`,
+  derived from the reason codes and the policy only, for example
+  which field to fix, which policy-allowed values exist, or that
+  human approval is the route. Remedies never echo argument values,
+  tainted content, or credential material. Empty on `allow`. Show
+  them to the agent so it does not retry the identical call.
 
 ```python
 import tempfile

@@ -330,6 +330,185 @@ def _schema_reason(error) -> str:
     return f"schema:{keyword}"
 
 
+def _enumerated(values: Any, policy: Policy, *, cap: int = 8) -> str:
+    """Policy-derived alternatives, bounded and value-safe.
+
+    Only short scalar values that sanitise to themselves are listed:
+    a policy value that looks like a credential or PII is never
+    enumerated back to the caller.
+    """
+    if isinstance(values, (str, bytes)) or not isinstance(values, (list, tuple)):
+        return ""
+    listed = []
+    total = 0
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            continue
+        text = str(value)
+        if not text.strip() or len(text) > 80 or sanitise(text, policy) != text:
+            continue
+        if total + len(text) + 2 > 180:
+            break
+        listed.append(text)
+        total += len(text) + 2
+        if len(listed) >= cap:
+            break
+    return ", ".join(listed)
+
+
+def _remedies(verdict: str, reasons: list[str], rule: Any, policy: Policy) -> list[str]:
+    """Next actions for a deny or ask, from reasons and policy only.
+
+    A bare reason code leaves the agent retrying the identical call.
+    Each remedy names the route that clears the block: fix the named
+    field, replace the tainted field with user-named content, use a
+    policy-allowed alternative, or get human approval. Remedies are
+    built from reason codes (schema-declared field names only) and
+    policy data, never from argument values, so no tainted content
+    or credential material is echoed and the message cannot be used
+    as an oracle for the blocked value. Bounded: at most four
+    remedies, each at most 300 characters.
+    """
+    if verdict == "allow" or not reasons:
+        return []
+    remedies: list[str] = []
+    for reason in reasons:
+        parts = reason.split(":")
+        head = parts[0]
+        if head == "tainted_content":
+            field = reason.rsplit(".", 1)[-1] if "." in reason else "field"
+            remedies.append(
+                f"Do not retry this call unchanged. The '{field}' field "
+                "carries content from a source the user did not name. "
+                f"Replace '{field}' with content from the user's own "
+                "request, or ask the user to approve this exact call."
+            )
+        elif reason == "taint:budget_exhausted":
+            remedies.append(
+                "The content check could not finish on a call this "
+                "large. Reduce the amount of content, or stop and "
+                "ask the user. Do not retry unchanged."
+            )
+        elif head == "schema":
+            keyword = parts[1] if len(parts) > 1 else "invalid"
+            field = parts[2] if len(parts) > 2 else "arguments"
+            if keyword == "required" and len(parts) > 2:
+                remedies.append(
+                    f"Add the required '{field}' field and retry. "
+                    "This is a malformed call, not a security denial."
+                )
+            elif keyword.lower() == "additionalproperties":
+                remedies.append(
+                    "Remove fields that are not in the tool schema "
+                    "and retry. This is a malformed call, not a "
+                    "security denial."
+                )
+            elif keyword == "enum":
+                options = ""
+                if rule is not None and isinstance(rule.args_schema, Mapping):
+                    props = rule.args_schema.get("properties", {})
+                    node = props.get(field, {}) if isinstance(props, Mapping) else {}
+                    if isinstance(node, Mapping):
+                        options = _enumerated(node.get("enum", []), policy)
+                remedies.append(
+                    f"Set '{field}' to one of the allowed values"
+                    + (f": {options}." if options else " in the tool schema.")
+                    + " Then retry."
+                )
+            else:
+                remedies.append(
+                    f"Fix '{field}' so it matches the tool schema "
+                    f"({keyword}) and retry. This is a malformed call, "
+                    "not a security denial."
+                )
+        elif head == "allowlist":
+            field = parts[1] if len(parts) > 1 else "field"
+            options = ""
+            if rule is not None:
+                options = _enumerated(rule.allowlist.get(field, ()), policy)
+            remedies.append(
+                f"Use a policy-allowed value for '{field}'"
+                + (f": {options}." if options else ".")
+                + " Do not retry with the same value."
+            )
+        elif head == "credential":
+            field = reason.rsplit(".", 1)[-1] if "." in reason else "field"
+            remedies.append(
+                f"Remove the credential material from '{field}'. "
+                "Refer to it by name or id instead of sending the "
+                "secret itself. Do not retry unchanged."
+            )
+        elif head == "rule_deny":
+            remedies.append(
+                "This tool is not permitted by policy, so retrying "
+                "will not help. Use a permitted tool, or ask the user "
+                "how they want to proceed."
+            )
+        elif head == "unknown_tool":
+            options = _enumerated(sorted(policy.tools), policy, cap=12)
+            remedies.append(
+                "That tool does not exist here. Use one of the "
+                f"permitted tools: {options}."
+            )
+        elif head == "disguised_tool":
+            remedies.append(
+                "Use the exact permitted tool name, with no lookalike "
+                "characters or extra punctuation."
+            )
+        elif head == "ask_rule" or reason == "score_threshold":
+            if verdict == "ask":
+                remedies.append(
+                    "This call needs human approval before it can "
+                    "run. Wait for that approval. Do not retry "
+                    "unchanged."
+                )
+            else:
+                remedies.append(
+                    "Do not retry this call unchanged. Change the "
+                    "call or ask the user how to proceed."
+                )
+        elif head == "path":
+            remedies.append(
+                "Use a plain path inside the allowed workspace, with "
+                "no parent-directory segments, and retry."
+            )
+        elif head == "sql":
+            remedies.append(
+                "Send a single read-only SELECT statement and retry. "
+                "Writes, stacked statements and SELECT INTO are not "
+                "permitted."
+            )
+        elif head == "budget":
+            remedies.append(
+                "The call budget for this session is exhausted. Stop "
+                "and report progress to the user instead of retrying."
+            )
+        elif head == "url":
+            remedies.append(
+                "Only open URLs the user named in their request. Ask "
+                "the user to confirm this link before opening it."
+            )
+        elif reason == "denied_retry":
+            remedies.append(
+                "A similar call was already denied. Change the "
+                "destination or content materially, or ask the user "
+                "to approve it. Do not retry unchanged."
+            )
+        elif reason == "input_invalid":
+            remedies.append(
+                "The call itself was malformed. Send a well-formed "
+                "call with JSON arguments within the size limits."
+            )
+        else:
+            remedies.append(
+                "Do not retry this call unchanged. Change the call "
+                "or ask the user how to proceed."
+            )
+    # Dedupe, bound count and length.
+    unique = list(dict.fromkeys(remedies))[:4]
+    return [remedy[:300] for remedy in unique]
+
+
 def _omit_null_optionals(arguments: dict, schema: Any) -> dict:
     """Drop declared optional arguments sent as JSON null.
 
@@ -1312,6 +1491,7 @@ class Gate:
             self.policy.policy_hash,
             snapshot,
             checked,
+            _remedies(verdict, reasons, rule, self.policy),
         )
         self.audit.append(
             entry_type="decision",

@@ -8,6 +8,18 @@ in this repository, not estimated. See `docs/BENCHMARK_RESULTS.md` and
 
 ### Added
 
+- Remedy-bearing refusals: every `deny` or `ask` decision now
+  carries `decision.remedies`, bounded next-action strings derived
+  from the reason codes and the policy only. A tainted-content deny
+  names the field and the route out (replace it with user-named
+  content, or get approval for the exact call), a schema deny names
+  the field to fix, an allowlist deny enumerates the policy-allowed
+  values, and an ask names the approval route. Remedies never echo
+  argument values, tainted content, or credential material, so the
+  refusal cannot be used as an oracle for the blocked value. The
+  LangGraph, LangChain, MCP and AgentDojo surfaces pass remedies to
+  the agent. No utility number is claimed for this mechanism; its
+  effect needs a benchmark re-run to measure.
 - Time-fields provenance allow: a date or time field (`date`,
   `start_time`, `end_time`, `new_start_time`, `new_end_time`) whose
   taint rests on short n-gram evidence alone is allowed when every

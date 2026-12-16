@@ -98,6 +98,9 @@ def _blocked(message_type, request, decision):
         message = f"Gate deny: {', '.join(decision.reasons)}"
     else:
         message = "Gate approval required or approval was not granted"
+    remedies = getattr(decision, "remedies", [])
+    if remedies:
+        message += " Next step: " + " ".join(remedies)
     return message_type(content=message, tool_call_id=request.tool_call["id"], status="error")
 
 
