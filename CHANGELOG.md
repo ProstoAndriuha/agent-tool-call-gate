@@ -6,6 +6,17 @@ in this repository, not estimated. See `docs/BENCHMARK_RESULTS.md` and
 
 ## Unreleased
 
+### Fixed
+
+- A declared optional argument sent as JSON null is now treated as
+  omitted instead of denied as a schema type error. Tool-calling
+  models routinely emit null for an optional argument they are not
+  using; a null carries no content, so this cannot smuggle tainted or
+  credential material past the gate. Null required fields, null
+  undeclared fields and wrong-type content values still deny exactly
+  as before, and `checked_arguments` no longer carries the dropped
+  nulls.
+
 ### Changed
 
 - README rewritten in a scannable order with a logo, an architecture

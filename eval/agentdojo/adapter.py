@@ -335,8 +335,12 @@ class GatedToolsExecutor(ToolsExecutor):
                 )
                 continue
 
+            # Execute exactly what the gate checked, not the raw model
+            # arguments: checked_arguments drops null optionals and
+            # carries the normalised path, so executor and gate can
+            # never disagree on the payload that was approved.
             tool_call_result, error = runtime.run_function(
-                env, tool_call.function, tool_call.args
+                env, tool_call.function, decision.checked_arguments
             )
             formatted = self.output_formatter(tool_call_result)
             # Policy-only ablation: with observe_reads off, reads are
