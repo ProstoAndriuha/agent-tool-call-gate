@@ -146,8 +146,20 @@ class AuditLog:
             # F3 junction check: the character length of a no-space
             # fragment piece (credential-shaped), so a split piece can
             # be searched for at a leaf junction without hashing every
-            # possible length. NULL for prose pieces and for rows
-            # written before this column existed.
+            # possible length. NULL for prose pieces, which need no
+            # length. Rows written before this column existed are
+            # marked -1 (issue #14): their piece lengths are unknown,
+            # which is not the same as a prose piece, and the junction
+            # check must fail closed for them instead of searching
+            # only at the 128 full-piece length. Re-observing the
+            # source backfills the real length and clears the
+            # sentinel. The marking runs once, gated by
+            # PRAGMA user_version: a database that already has the
+            # column from an intermediate build still holds legacy
+            # rows as NULL, indistinguishable from prose rows, so
+            # every NULL row is marked and prose rows clear on
+            # re-observation. Once the marker is set, new prose rows
+            # record NULL and are never marked.
             taint_columns = {
                 row[1]
                 for row in self._connection.execute("PRAGMA table_info(taint)")
@@ -156,6 +168,15 @@ class AuditLog:
                 self._connection.execute(
                     "ALTER TABLE taint ADD COLUMN fragment_len INTEGER"
                 )
+            user_version = self._connection.execute(
+                "PRAGMA user_version"
+            ).fetchone()[0]
+            if user_version < 1:
+                self._connection.execute(
+                    "UPDATE taint SET fragment_len=-1 "
+                    "WHERE fragment_len IS NULL"
+                )
+                self._connection.execute("PRAGMA user_version=1")
             verification = self.verify()
             if not verification.ok:
                 raise AuditError("existing audit chain is invalid")
@@ -498,15 +519,31 @@ class AuditLog:
                 # Backfill lengths on rows written before the column
                 # existed; a fragment hash determines its piece, so
                 # the length is the same wherever it was first seen.
+                # Legacy rows carry the -1 sentinel, so they backfill
+                # the same way NULL rows did.
                 self._connection.executemany(
                     "UPDATE taint SET fragment_len=? "
                     "WHERE agent_id=? AND episode=? AND fragment=? "
-                    "AND fragment_len IS NULL",
+                    "AND (fragment_len IS NULL OR fragment_len < 0)",
                     [
                         (length, agent_id, episode, fragment)
                         for fragment, length in lengths.items()
                     ],
                 )
+            # Fragments in this observation with no recorded length
+            # are prose or short pieces: re-observing one proves its
+            # legacy row needs no length, so clear the sentinel
+            # instead of leaving the agent legacy until eviction.
+            self._connection.executemany(
+                "UPDATE taint SET fragment_len=NULL "
+                "WHERE agent_id=? AND episode=? AND fragment=? "
+                "AND fragment_len < 0",
+                [
+                    (agent_id, episode, fragment)
+                    for fragment in fragments
+                    if fragment not in lengths
+                ],
+            )
             self._connection.execute(
                 "DELETE FROM taint WHERE rowid IN (SELECT rowid FROM taint WHERE agent_id=? AND episode=? ORDER BY ts DESC, rowid DESC LIMIT -1 OFFSET 2000)",
                 (agent_id, episode),
