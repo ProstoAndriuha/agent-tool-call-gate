@@ -271,7 +271,8 @@ secret split across calls is denied on the call that completes it, and
 retained prior segments (issue #13, below) keep an earlier piece at a
 joinable boundary across benign calls;
 decode-and-check adds base64, hex, ROT13, and reverse readings (singles
-plus ordered pairs) to credential scanning, risk scoring, redaction,
+plus ordered pairs, including base64 over base64 and hex over hex) to
+credential scanning, risk scoring, redaction,
 and a separate taint decode phase, so an encoded secret or credential
 is recognised; and observation storage collects distinct hashes first,
 so a repeated filler cannot consume the 200-hash cap. A lone BEGIN
@@ -355,6 +356,22 @@ ended, decoy long runs beyond the candidate-tail bound, a prose
 piece followed by a long benign prose suffix, and a flank needing
 more than the 16,384-char word-context cap. Retained segments do
 not persist across reopening, by design, like the recent buffer.
+
+The leaf decode phase has its own hash budgets (issue #18), separate
+for the fragment and shingle families so neither starves the other,
+scaling per leaf with decoded readings (2,048 fragment and 8,192
+shingle hashes per leaf) under absolute caps of 65,536 and 262,144,
+and running out fails closed. It used to spend only the remainder of
+the shared 500-hash budget, so filler in one leaf diluted it until a
+whole encoded prose payload after four filler sentences allowed; the
+fragment spend also consumed the remainder before the shingle check
+that carries prose evidence ran. Decoded readings carry only 256
+chars of context either side of the span at any leaf length, so the
+filler is not spliced into every reading, and an encoded run
+contributes aligned prefixes as well as suffixes, so a value fused
+with a following word still decodes. Triple encodings do not compose
+in the leaf decode phase, and past the caps a call denies
+`taint:budget_exhausted` rather than passing unchecked readings.
 
 ### Normalization
 

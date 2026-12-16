@@ -109,6 +109,39 @@ in this repository, not estimated. See `docs/BENCHMARK_RESULTS.md` and
 
 ### Fixed
 
+- Decode-phase budget dilution in one leaf (issue #18): a whole
+  encoded prose payload after filler inside a single leaf allowed,
+  because the leaf phase spent most of the shared 500-hash budget
+  on the filler and the decode phase, which only got the
+  remainder, spent that on fragment hashes of the many decoded
+  variants (each carrying the whole filler) before the shingle
+  check that carries prose evidence ran. Measured on 16 Dec 2026:
+  base64 and hex prose denied with no filler and with two filler
+  sentences, allowed from four to twenty filler sentences, and
+  denied again only when the leaf phase itself exhausted; a
+  double-base64 or double-hex payload allowed even with no
+  filler, because the leaf decode sequences excluded identity
+  pairs. The decode phase now has its own fragment and shingle
+  budgets, separate so neither family starves the other, scaling
+  per leaf with decoded readings (2,048 fragment and 8,192
+  shingle hashes per leaf, measured worst per leaf about 1,120
+  and 6,584) under absolute caps of 65,536 and 262,144, and
+  running out fails closed instead of passing unchecked
+  readings. Decoded readings carry only 256 chars of context
+  either side of the span at any leaf length, base64-over-base64
+  and hex-over-hex are decode sequences, and an encoded run
+  contributes aligned prefixes as well as suffixes, so a value
+  fused with a following word still decodes. Encoded prose in
+  every family now denies at every filler size measured, benign
+  encoded prose and benign long prose still allow, and 32
+  distinct benign base64 fields still allow. The cost is a
+  complete decode check: benign encoded-field calls measured
+  about 1.3 to 1.7 times slower than before on this VM. Triple
+  encodings still do not compose in the leaf decode phase, an
+  encoded value fused with more than eight aligned groups of
+  encoded junk on either side is not reached by the prefix or
+  suffix scan, and past the caps a call denies
+  `taint:budget_exhausted`.
 - Junction hash budgets scale with the junctions and pairs
   examined, under absolute caps (issue #17). Measurement first:
   fixed budgets denied benign multi-leaf writes from 6 distinct
