@@ -8,7 +8,7 @@
 **Allow, deny, or ask a human, before the tool runs.**
 
 [![PyPI](https://img.shields.io/pypi/v/agent-tool-call-gate.svg)](https://pypi.org/project/agent-tool-call-gate/)
-[![CI](https://github.com/waseem1302-x/agent-tool-call-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/waseem1302-x/agent-tool-call-gate/actions/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/waseem1302-x/agent-tool-call-gate/ci.yml?branch=main&label=CI)](https://github.com/waseem1302-x/agent-tool-call-gate/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/pypi/pyversions/agent-tool-call-gate.svg)](https://pypi.org/project/agent-tool-call-gate/)
 [![License: MIT](https://img.shields.io/github/license/waseem1302-x/agent-tool-call-gate.svg)](https://github.com/waseem1302-x/agent-tool-call-gate/blob/main/LICENSE)
 [![Glama MCP server](https://glama.ai/mcp/servers/waseem1302-x/agent-tool-call-gate/badges/score.svg)](https://glama.ai/mcp/servers/waseem1302-x/agent-tool-call-gate)
