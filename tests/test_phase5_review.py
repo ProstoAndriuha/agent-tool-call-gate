@@ -138,12 +138,13 @@ def test_joined_check_spend_is_subtracted_from_decode_budget(tmp_path):
     gate = make_gate(tmp_path)
     observe(gate)
     assert write(gate, SENTENCE[:40]).verdict == "allow"  # feeds the buffer
-    # Two quoted tokens, not six: the prior-segment check
-    # (issue #13) also spends hashes that are subtracted from
-    # the shared budget, and with six tokens the decode
+    # Two quoted tokens, not six: with six tokens the decode
     # fragment phase exhausts what remains before the decode
-    # shingle phase can run. The accounting invariant below is
-    # unchanged.
+    # shingle phase can run. The junction, skip-junction and
+    # prior-segment checks spend from their own budgets and no
+    # longer subtract from the shared budget (issue #15), so
+    # their spend is measured separately below and the joined
+    # accounting invariant is unchanged.
     leaf = (
         "ordinary filler meeting notes. "
         + " ".join(f"'abcd{i}efgh'" for i in range(2))
@@ -166,19 +167,59 @@ def test_joined_check_spend_is_subtracted_from_decode_budget(tmp_path):
         rr_calls.append((len(streams), budget, out[1], out[2]))
         return out
 
+    junction_spent = {"n": 0}
+    orig_junction_hits = (
+        taint_mod._junction_encoded_hits,
+        taint_mod._junction_fragment_hits,
+        taint_mod._junction_shingle_hits,
+        taint_mod._pair_shingle_hits,
+    )
+
+    def junction_spy(original):
+        def wrapped(*args, **kwargs):
+            # Encoded hits call the fragment and shingle helpers
+            # internally and already include their spend, so only
+            # the outermost junction call counts.
+            outermost = not junction_spent.get("active")
+            junction_spent["active"] = True
+            try:
+                result = original(*args, **kwargs)
+            finally:
+                if outermost:
+                    junction_spent["active"] = False
+            if outermost:
+                junction_spent["n"] += result[-1]
+            return result
+
+        return wrapped
+
     taint_mod.hashlib = Counter
     taint_mod._round_robin = spy
+    (
+        taint_mod._junction_encoded_hits,
+        taint_mod._junction_fragment_hits,
+        taint_mod._junction_shingle_hits,
+        taint_mod._pair_shingle_hits,
+    ) = [junction_spy(original) for original in orig_junction_hits]
     try:
         gate._taint.matches("alice", {"content": leaf})
     finally:
         taint_mod.hashlib = orig_hashlib
         taint_mod._round_robin = orig_round_robin
+        (
+            taint_mod._junction_encoded_hits,
+            taint_mod._junction_fragment_hits,
+            taint_mod._junction_shingle_hits,
+            taint_mod._pair_shingle_hits,
+        ) = orig_junction_hits
     assert len(rr_calls) == 4  # leaf frag/shingle, decode frag/shingle
     leaf_spent = rr_calls[0][3] + rr_calls[1][3]
-    joined_spent = counter["n"] - sum(call[3] for call in rr_calls)
+    joined_spent = (
+        counter["n"] - sum(call[3] for call in rr_calls) - junction_spent["n"]
+    )
     assert joined_spent > 0  # the scenario must exercise the joined check
     assert rr_calls[2][1] == 500 - leaf_spent - joined_spent
-    assert counter["n"] <= 510
+    assert counter["n"] <= 510 + junction_spent["n"]
     gate.close()
 
 

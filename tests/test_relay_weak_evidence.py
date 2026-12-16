@@ -154,9 +154,18 @@ def test_exact_zero_budget_identifier_skip_denies(tmp_path):
         "with the other vendor records from the regional office."
     )
     gate = _gate(tmp_path, [(TEXT, NAMED), (unnamed_text, UNNAMED)])
+    # Calibrated so the junk leaves drain the shared budget to
+    # exactly zero in the weak loop, before the body leaves: the
+    # junction budgets are separate and no longer subtract from
+    # the shared budget (issue #15), so the junk shape that hit
+    # exactly zero before now overshoots by three hashes.
     junk = [
         " ".join(f"w{chr(97 + offset)}{index}z" for offset in range(7))
-        for index in range(30)
+        for index in range(22)
+    ]
+    junk += [
+        " ".join(f"w{chr(97 + offset)}{index}z" for offset in range(6))
+        for index in range(22, 30)
     ]
     junk.append(" ".join(f"w{chr(97 + offset)}999z" for offset in range(4)))
     tainted, exhausted = gate._taint.matches(

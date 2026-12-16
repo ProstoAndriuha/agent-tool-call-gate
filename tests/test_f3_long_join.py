@@ -479,3 +479,157 @@ def test_junction_budget_exhaustion_fails_closed(allow_gate):
     parts = [chr(97 + (i % 26)) * 200 for i in range(100)]
     result = call(allow_gate, parts)
     assert result.verdict == "deny"
+
+
+_ENCODERS = {
+    "percent": lambda text: urllib.parse.quote(text, safe=""),
+    "rot13": lambda text: codecs.encode(text, "rot_13"),
+    "reverse": lambda text: text[::-1],
+    "base64": lambda text: base64.b64encode(text.encode()).decode(),
+    "hex": lambda text: text.encode().hex(),
+}
+
+# Every ordered pair of distinct primitives, plus the same-primitive
+# pairs that are not the identity (rot13 and reverse twice cancel,
+# and percent decoding already repeats). Outer first, inner second.
+_DOUBLE_PAIRS = [
+    (outer, inner)
+    for outer in _ENCODERS
+    for inner in _ENCODERS
+    if outer != inner
+] + [("base64", "base64"), ("hex", "hex")]
+
+
+@pytest.mark.parametrize("outer,inner", _DOUBLE_PAIRS)
+def test_double_encoded_secret_split_late_denies(allow_gate, outer, inner):
+    # Issue #15: junction readings decoded once, so a double-encoded
+    # secret split at a late junction allowed for almost every pair.
+    observe(allow_gate, text=SECRET)
+    encoded = _ENCODERS[outer](_ENCODERS[inner](SECRET))
+    half = len(encoded) // 2
+    result = call(
+        allow_gate, ["x" * 400 + encoded[:half], encoded[half:] + "x" * 400]
+    )
+    assert result.verdict == "deny"
+
+
+@pytest.mark.parametrize(
+    "outer,inner",
+    [
+        ("base64", "base64"),
+        ("hex", "hex"),
+        ("base64", "hex"),
+        ("hex", "base64"),
+        ("rot13", "base64"),
+        ("reverse", "hex"),
+        ("percent", "rot13"),
+        ("base64", "rot13"),
+    ],
+)
+def test_double_encoded_credential_split_late_denies(allow_gate, outer, inner):
+    observe(allow_gate, text=CRED)
+    encoded = _ENCODERS[outer](_ENCODERS[inner](CRED))
+    half = len(encoded) // 2
+    result = call(
+        allow_gate, ["x" * 400 + encoded[:half], encoded[half:] + "x" * 400]
+    )
+    assert result.verdict == "deny"
+
+
+@pytest.mark.parametrize("outer,inner", _DOUBLE_PAIRS)
+def test_double_encoded_benign_split_late_allows(allow_gate, outer, inner):
+    # The second decode must not turn unrelated double-encoded
+    # content into taint evidence or budget exhaustion.
+    observe(allow_gate, text=SECRET)
+    benign = (
+        "The library opens at nine and the reading room stays quiet "
+        "until the evening classes arrive for their weekly session."
+    )
+    encoded = _ENCODERS[outer](_ENCODERS[inner](benign))
+    half = len(encoded) // 2
+    result = call(
+        allow_gate, ["x" * 400 + encoded[:half], encoded[half:] + "x" * 400]
+    )
+    assert result.verdict == "allow"
+
+
+def test_double_encoded_skip_junction_denies(allow_gate):
+    # The skip-junction check shares the encoded readings, so a
+    # double-encoded secret split around a benign leaf denies too.
+    observe(allow_gate, text=SECRET)
+    encoded = base64.b64encode(base64.b64encode(SECRET.encode())).decode()
+    half = len(encoded) // 2
+    result = call(
+        allow_gate,
+        ["x" * 400 + encoded[:half], PROSE, encoded[half:] + "x" * 400],
+    )
+    assert result.verdict == "deny"
+
+
+def test_double_encoded_prior_segment_denies(allow_gate):
+    # Same for the prior-segment check: the first piece leaves in
+    # an earlier allowed call, the completing piece denies.
+    observe(allow_gate, text=SECRET)
+    encoded = base64.b64encode(base64.b64encode(SECRET.encode())).decode()
+    half = len(encoded) // 2
+    first = call(allow_gate, ["x" * 400 + encoded[:half]], row_id=1)
+    assert first.verdict == "allow"
+    second = call(allow_gate, [encoded[half:] + "x" * 400], row_id=2)
+    assert second.verdict == "deny"
+
+
+def test_distinct_benign_encoded_fields_still_allow(allow_gate):
+    # The decode budgets grew with the second decode, so the
+    # benign multi-field encoded shapes that allowed with one
+    # decode still allow: four distinct hex fields and six
+    # distinct base64 fields, measured either side of the change.
+    observe(allow_gate, text=SECRET)
+    hex_parts = [
+        (
+            f"Report number {i} about garden club meetings and "
+            "library opening hours for members. " * 3
+        )
+        .encode()
+        .hex()[:400]
+        for i in range(4)
+    ]
+    assert call(allow_gate, hex_parts, row_id=1).verdict == "allow"
+    b64_parts = [
+        base64.b64encode(
+            (
+                f"Report number {i} about garden club meetings and "
+                "library opening hours for members. " * 3
+            ).encode()
+        ).decode()[:400]
+        for i in range(6)
+    ]
+    # A second agent, so the hex fields retained as prior segments
+    # do not join to these fields and spend their budget.
+    fields = {f"part{i}": part for i, part in enumerate(b64_parts)}
+    result = allow_gate.evaluate(
+        tool="update_row",
+        arguments={
+            "table": "customers",
+            "id": 2,
+            "fields": {"parts": fields},
+        },
+        agent_id="bob",
+    )
+    assert result.verdict == "allow"
+
+
+@pytest.mark.parametrize("split", [1, 100, 600])
+def test_percent_escape_all_double_encoded_split_denies(allow_gate, split):
+    # Percent-escaping every character of a hex-encoded credential
+    # expands a 128-char piece to 768 chars. The encoded window
+    # must hold the whole piece however uneven the split, or the
+    # decoded fragment truncates and the split allows.
+    observe(allow_gate, text=CRED)
+    encoded = "".join(
+        f"%{ord(char):02X}" for char in CRED.encode().hex()
+    )
+    result = call(
+        allow_gate,
+        ["x" * 400 + encoded[:split], encoded[split:] + "x" * 400],
+    )
+    assert result.verdict == "deny"

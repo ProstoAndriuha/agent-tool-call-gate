@@ -109,6 +109,30 @@ in this repository, not estimated. See `docs/BENCHMARK_RESULTS.md` and
 
 ### Fixed
 
+- Double-encoded late junctions are now covered (issue #15).
+  Junction encoded readings decoded once, so a double-encoded
+  secret split at a late leaf junction allowed for 20 of the 25
+  ordered pairs of percent, ROT13, reverse, base64 and hex in
+  reproduction. Each first reading is now decoded a second time,
+  composing every ordered pair except the identity pairs (ROT13
+  and reverse twice cancel; percent decoding already repeats),
+  with marker prefilters for percent, base64 and hex inner
+  encodings, deduplication, and the same fail-closed hash budgets.
+  The encoded window widened from 384 to 768 chars either side so
+  a whole 128-char piece percent-escaped over hex fits however
+  uneven the split, and retained prior segments widened with it
+  (at most 9 x 768 chars per agent). Measured cost on benign
+  encoded junction windows: hex 939 to 4,198 hashes and base64
+  674 to 3,234 hashes per junction, so the decode budgets are six
+  times their single-decode values (24,576 consecutive, 49,152
+  skip and prior). The benign
+  multi-field shapes that allowed before still allow, four
+  distinct hex fields and six distinct base64 fields, and
+  identical templated windows now share one search per call.
+  Junction spend no longer subtracts from the shared 500-hash
+  budget, so the weak identifier and short-gram checks cannot be
+  starved by encoded junction work; the budgets are separate, as
+  issue #17 intended.
 - Pre-upgrade taint rows no longer miss unaligned final-piece
   splits (issue #14). Rows written before fragment lengths were
   stored are marked with a -1 sentinel by a one-time migration,

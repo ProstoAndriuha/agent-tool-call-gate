@@ -324,9 +324,9 @@ def test_worst_case_work_per_call_is_bounded_and_pinned():
     # and prior-segment checks all run in one call (issue #17
     # interaction): at most 512 consecutive junctions, 4,096
     # skip pairs and 45 prior pairs per payload key are
-    # examined, and the hash budgets total 4,096 + 4,096
-    # consecutive plus 16,384 + 8,192 skip plus 16,384 + 8,192
-    # prior = 57,344 hashes. Budgets are checked after each
+    # examined, and the hash budgets total 4,096 + 24,576
+    # consecutive plus 16,384 + 49,152 skip plus 16,384 + 49,152
+    # prior = 159,744 hashes. Budgets are checked after each
     # junction or pair, so spend can pass a budget only by that
     # one junction's or pair's bounded window work, and then
     # the call fails closed. Separate budgets mean no check
@@ -337,11 +337,11 @@ def test_worst_case_work_per_call_is_bounded_and_pinned():
     assert taint._SKIP_JUNCTION_MAX_INTERVENING == 8
     assert taint._SKIP_JUNCTION_MAX_PAIRS == 4096
     assert taint._JUNCTION_HASH_BUDGET == 4096
-    assert taint._JUNCTION_DECODE_HASH_BUDGET == 4096
+    assert taint._JUNCTION_DECODE_HASH_BUDGET == 24576
     assert taint._SKIP_JUNCTION_HASH_BUDGET == 16384
-    assert taint._SKIP_JUNCTION_DECODE_HASH_BUDGET == 8192
+    assert taint._SKIP_JUNCTION_DECODE_HASH_BUDGET == 49152
     assert taint._PRIOR_HASH_BUDGET == 16384
-    assert taint._PRIOR_DECODE_HASH_BUDGET == 8192
+    assert taint._PRIOR_DECODE_HASH_BUDGET == 49152
     assert (
         taint._JUNCTION_HASH_BUDGET
         + taint._JUNCTION_DECODE_HASH_BUDGET
@@ -349,7 +349,7 @@ def test_worst_case_work_per_call_is_bounded_and_pinned():
         + taint._SKIP_JUNCTION_DECODE_HASH_BUDGET
         + taint._PRIOR_HASH_BUDGET
         + taint._PRIOR_DECODE_HASH_BUDGET
-        == 57344
+        == 159744
     )
 
 
