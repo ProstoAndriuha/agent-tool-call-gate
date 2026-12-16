@@ -309,19 +309,40 @@ def test_segments_do_not_persist_across_reopening(tmp_path):
 
 def test_legacy_rows_without_lengths_across_benign_call_denies(tmp_path):
     # Pre-upgrade rows have no stored fragment lengths (issue
-    # #14); the prior-segment search falls back to length 128,
-    # which spans the 100/100 split, so it still denies.
+    # #14); the prior-segment search tries every possible piece
+    # length for a legacy agent, which spans the 100/100 split, so
+    # it still denies.
     gate = Gate(DEFAULT_POLICY, tmp_path / "audit.db")
     observe(gate, text=CRED)
     gate.close()
     connection = sqlite3.connect(tmp_path / "audit.db")
     connection.execute("ALTER TABLE taint DROP COLUMN fragment_len")
+    connection.execute("PRAGMA user_version=0")
     connection.commit()
     connection.close()
     reopened = Gate(DEFAULT_POLICY, tmp_path / "audit.db")
     assert write(reopened, CRED[:100]).verdict == "allow"
     assert write(reopened, PROSE).verdict == "allow"
     assert write(reopened, CRED[100:]).verdict == "deny"
+    reopened.close()
+
+
+def test_legacy_rows_unaligned_across_benign_call_denies(tmp_path):
+    # Issue #14, prior-segment shape: the split at 160 crosses
+    # inside the 72-char final piece across a benign intervening
+    # call, which the old 128-only fallback could not see.
+    gate = Gate(DEFAULT_POLICY, tmp_path / "audit.db")
+    observe(gate, text=CRED)
+    gate.close()
+    connection = sqlite3.connect(tmp_path / "audit.db")
+    connection.execute("ALTER TABLE taint DROP COLUMN fragment_len")
+    connection.execute("PRAGMA user_version=0")
+    connection.commit()
+    connection.close()
+    reopened = Gate(DEFAULT_POLICY, tmp_path / "audit.db")
+    assert write(reopened, "x" * 100 + CRED[:160]).verdict == "allow"
+    assert write(reopened, PROSE).verdict == "allow"
+    assert write(reopened, CRED[160:] + "x" * 256).verdict == "deny"
     reopened.close()
 
 

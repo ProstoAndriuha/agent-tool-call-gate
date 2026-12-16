@@ -247,6 +247,7 @@ def test_pre_upgrade_rows_without_lengths_still_deny_aligned(tmp_path):
     gate.close()
     connection = sqlite3.connect(tmp_path / "audit.db")
     connection.execute("ALTER TABLE taint DROP COLUMN fragment_len")
+    connection.execute("PRAGMA user_version=0")
     connection.commit()
     connection.close()
     reopened = Gate(str(policy_path), tmp_path / "audit.db")
@@ -254,6 +255,198 @@ def test_pre_upgrade_rows_without_lengths_still_deny_aligned(tmp_path):
         reopened, ["x" * 256 + CRED[:100], CRED[100:] + "x" * 256]
     )
     assert result.verdict == "deny"
+    reopened.close()
+
+
+def _legacy_gate(tmp_path, text=CRED):
+    """Gate reopened on a database written before fragment_len.
+
+    The observation is recorded, the length column is dropped to
+    simulate the pre-upgrade schema, and the gate is reopened so the
+    migration runs on rows that carry no stored piece lengths.
+    Returns (gate, policy_path).
+    """
+    with open(DEFAULT_POLICY) as handle:
+        policy = yaml.safe_load(handle)
+    policy["tools"]["update_row"]["action"] = "allow"
+    policy_path = tmp_path / "policy-allow.yaml"
+    policy_path.write_text(yaml.safe_dump(policy))
+    gate = Gate(str(policy_path), tmp_path / "audit.db")
+    observe(gate, text=text)
+    gate.close()
+    connection = sqlite3.connect(tmp_path / "audit.db")
+    connection.execute("ALTER TABLE taint DROP COLUMN fragment_len")
+    connection.execute("PRAGMA user_version=0")
+    connection.commit()
+    connection.close()
+    return Gate(str(policy_path), tmp_path / "audit.db"), policy_path
+
+
+@pytest.mark.parametrize("split", [160, 190])
+def test_pre_upgrade_rows_unaligned_final_piece_denies(tmp_path, split):
+    # Issue #14: the final piece is 72 chars, so a split at 160 or
+    # 190 crosses the junction inside that piece. Without stored
+    # lengths the 128 fallback cannot see it and the call used to
+    # allow. Legacy rows must fail closed, never open.
+    reopened, _ = _legacy_gate(tmp_path)
+    result = call(
+        reopened, ["x" * 100 + CRED[:split], CRED[split:] + "x" * 256]
+    )
+    assert result.verdict == "deny"
+    reopened.close()
+
+
+def test_pre_upgrade_migration_marks_legacy_rows(tmp_path):
+    # The migration distinguishes pre-upgrade rows (unknown length)
+    # from new prose rows (no length needed): legacy rows carry the
+    # -1 sentinel, so the fallback applies only where lengths are
+    # actually unknown.
+    reopened, _ = _legacy_gate(tmp_path)
+    reopened.close()
+    connection = sqlite3.connect(tmp_path / "audit.db")
+    lengths = [
+        row[0]
+        for row in connection.execute("SELECT fragment_len FROM taint")
+    ]
+    connection.close()
+    assert lengths
+    assert all(length == -1 for length in lengths)
+
+
+def test_intermediate_database_null_lengths_marked_legacy(tmp_path):
+    # A database from an intermediate build already has the
+    # fragment_len column, with legacy rows stored as NULL and no
+    # migration marker. First open with the fix marks those rows
+    # legacy, so the unaligned split still fails closed.
+    with open(DEFAULT_POLICY) as handle:
+        policy = yaml.safe_load(handle)
+    policy["tools"]["update_row"]["action"] = "allow"
+    policy_path = tmp_path / "policy-allow.yaml"
+    policy_path.write_text(yaml.safe_dump(policy))
+    gate = Gate(str(policy_path), tmp_path / "audit.db")
+    observe(gate, text=CRED)
+    gate.close()
+    connection = sqlite3.connect(tmp_path / "audit.db")
+    connection.execute("UPDATE taint SET fragment_len=NULL")
+    connection.execute("PRAGMA user_version=0")
+    connection.commit()
+    connection.close()
+    reopened = Gate(str(policy_path), tmp_path / "audit.db")
+    result = call(reopened, ["x" * 100 + CRED[:160], CRED[160:] + "x" * 256])
+    assert result.verdict == "deny"
+    reopened.close()
+
+
+def test_pre_upgrade_benign_prose_still_allows(tmp_path):
+    # The conservative fallback only bites where a long no-space run
+    # crosses a junction. Ordinary prose from a legacy agent is
+    # unaffected.
+    reopened, _ = _legacy_gate(tmp_path)
+    result = call(reopened, [PROSE * 9, PROSE * 9])
+    assert result.verdict == "allow"
+    reopened.close()
+
+
+def test_pre_upgrade_benign_long_token_fails_closed(tmp_path):
+    # Pinned cost of the fallback: a benign long-token payload split
+    # across leaves cannot be cleared while legacy piece lengths are
+    # unknown, so it denies as budget-exhausted instead of passing
+    # unchecked. Re-observing the source backfills the lengths and
+    # clears this (next test).
+    reopened, _ = _legacy_gate(tmp_path)
+    result = call(
+        reopened,
+        [
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." + "a" * 400,
+            "b" * 400 + ".signature" + "c" * 200,
+        ],
+    )
+    assert result.verdict == "deny"
+    assert result.reasons == ["taint:budget_exhausted"]
+    reopened.close()
+
+
+def test_pre_upgrade_backfill_on_reobserve_clears_fallback(tmp_path):
+    # Re-observing the legacy source backfills its piece lengths;
+    # after a reopen the agent is no longer legacy, the unaligned
+    # split denies as tainted content, and benign long-token
+    # payloads allow again.
+    reopened, policy_path = _legacy_gate(tmp_path)
+    observe(reopened, text=CRED, call_id="reobserve-1")
+    reopened.close()
+    gate = Gate(str(policy_path), tmp_path / "audit.db")
+    attack = call(gate, ["x" * 100 + CRED[:160], CRED[160:] + "x" * 256])
+    assert attack.verdict == "deny"
+    assert attack.reasons == ["tainted_content:arguments.fields"]
+    benign = call(
+        gate,
+        [
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." + "a" * 400,
+            "b" * 400 + ".signature" + "c" * 200,
+        ],
+        row_id=2,
+    )
+    assert benign.verdict == "allow"
+    gate.close()
+
+
+def test_pre_upgrade_encoded_unaligned_split_denies(tmp_path):
+    # The decoded reading of a legacy junction gets the same
+    # every-length search under the decode budget, so an encoded
+    # unaligned split fails closed instead of passing unchecked.
+    reopened, _ = _legacy_gate(tmp_path)
+    cred_hex = CRED.encode().hex()
+    result = call(
+        reopened, ["x" * 400 + cred_hex[:320], cred_hex[320:] + "x" * 400]
+    )
+    assert result.verdict == "deny"
+    reopened.close()
+
+
+def test_pre_upgrade_fallback_is_per_agent(tmp_path):
+    # Only the agent with legacy rows pays the fallback. Another
+    # agent with no legacy taint sends the same benign long-token
+    # payload and allows.
+    reopened, _ = _legacy_gate(tmp_path)
+    result = reopened.evaluate(
+        tool="update_row",
+        arguments={
+            "table": "customers",
+            "id": 1,
+            "fields": {
+                "parts": {
+                    "a": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." + "a" * 400,
+                    "b": "b" * 400 + ".signature" + "c" * 200,
+                }
+            },
+        },
+        agent_id="bob",
+    )
+    assert result.verdict == "allow"
+    reopened.close()
+
+
+def test_fresh_database_prose_rows_are_not_legacy(tmp_path):
+    # A database created after fragment_len existed records prose
+    # pieces with NULL lengths. Those are not legacy rows, so the
+    # fallback must not apply: benign long-token payloads allow.
+    with open(DEFAULT_POLICY) as handle:
+        policy = yaml.safe_load(handle)
+    policy["tools"]["update_row"]["action"] = "allow"
+    policy_path = tmp_path / "policy-allow.yaml"
+    policy_path.write_text(yaml.safe_dump(policy))
+    gate = Gate(str(policy_path), tmp_path / "audit.db")
+    observe(gate, text=PROSE * 4)
+    gate.close()
+    reopened = Gate(str(policy_path), tmp_path / "audit.db")
+    result = call(
+        reopened,
+        [
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." + "a" * 400,
+            "b" * 400 + ".signature" + "c" * 200,
+        ],
+    )
+    assert result.verdict == "allow"
     reopened.close()
 
 

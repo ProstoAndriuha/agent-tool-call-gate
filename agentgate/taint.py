@@ -807,37 +807,50 @@ def _junction_fragment_hits(
                 ).split()
             )
         )
+    # Candidate starts per length. The pieces searched for are
+    # no-space pieces (lengths are recorded only for those, and the
+    # legacy every-length expansion in matches() searches for an
+    # unknown no-space piece), so a matching substring lies wholly
+    # inside one no-space run; starts whose substring would contain
+    # a space can never hit and are not hashed. This is exact, and
+    # it makes asymmetric junctions cheap: when one side of the
+    # junction is prose, the crossing run is short on that side and
+    # few starts remain, so a legacy agent's benign prose write
+    # after a long-token write clears instead of exhausting the
+    # budget. Prose pieces crossing a junction are shingle
+    # evidence, not fragment evidence.
+    runs = [(match.start(), match.end()) for match in re.finditer(r"\S+", normalised)]
+    candidates: dict[int, list[tuple[int, int]]] = {}
+    estimate = 0
+    for length in lengths:
+        intervals = []
+        for run_start, run_end in runs:
+            if run_end - run_start < length:
+                continue
+            first, last = run_start, run_end - length
+            if offset is not None:
+                first = max(first, offset - length + 1 - 8)
+                last = min(last, offset - 1 + 8)
+            if first <= last:
+                intervals.append((first, last))
+                estimate += last - first + 1
+        candidates[length] = intervals
+    if hash_limit is not None and estimate > hash_limit:
+        # Refuse before hashing when the candidate set is so large
+        # that this one window would blow the budget; the caller
+        # marks the call exhausted and fails closed.
+        return set(), estimate
     hits: set[str] = set()
     spent = 0
-    if hash_limit is not None:
-        # Refuse before hashing when the distinct-length set is so
-        # large that this one window would blow the budget; the
-        # caller marks the call exhausted and fails closed.
-        estimate = 0
-        for length in lengths:
-            if length > len(normalised):
-                continue
-            if offset is None:
-                estimate += len(normalised) - length + 1
-            else:
-                estimate += length + 17
-        if estimate > hash_limit:
-            return set(), estimate
-    for length in lengths:
-        if length > len(normalised):
-            continue
-        if offset is None:
-            first, last = 0, len(normalised) - length
-        else:
-            first = max(0, offset - length + 1 - 8)
-            last = min(len(normalised) - length, offset - 1 + 8)
-        for start in range(first, last + 1):
-            digest = hashlib.sha256(
-                normalised[start : start + length].encode("utf-8")
-            ).hexdigest()
-            spent += 1
-            if digest in known:
-                hits.add(digest)
+    for length, intervals in candidates.items():
+        for first, last in intervals:
+            for start in range(first, last + 1):
+                digest = hashlib.sha256(
+                    normalised[start : start + length].encode("utf-8")
+                ).hexdigest()
+                spent += 1
+                if digest in known:
+                    hits.add(digest)
     return hits, spent
 
 
@@ -1743,14 +1756,21 @@ class TaintStore:
             self._provenance.setdefault(agent_id, {}).setdefault(fragment, set()).add(call_id)
         # No-space fragment piece lengths per agent, for the F3
         # junction substring search. Rows written before the length
-        # column existed contribute nothing here; the junction check
-        # always also searches at 128, the full-piece length.
+        # column existed carry the -1 sentinel (issue #14): their
+        # piece lengths are unknown, so the agent is legacy and the
+        # junction check searches every possible piece length within
+        # its hash budgets, failing closed where the budget cannot
+        # cover the search. The junction check always also searches
+        # at 128, the full-piece length.
         self._fragment_lengths: dict[str, set[int]] = {}
+        self._legacy_agents: set[str] = set()
         for agent_id, _fragment, length in self.audit.taint_fragment_length_rows(
             self._episode
         ):
             if isinstance(length, int) and length >= _JUNCTION_MIN_FRAGMENT:
                 self._fragment_lengths.setdefault(agent_id, set()).add(length)
+            elif isinstance(length, int) and length < 0:
+                self._legacy_agents.add(agent_id)
         self._shingles: dict[str, set[str]] = {}
         for agent_id, call_id, _, shingle, _ in self.audit.shingle_rows(self._episode):
             self._shingles.setdefault(agent_id, set()).add(shingle)
@@ -2366,6 +2386,16 @@ class TaintStore:
             lengths = set(self._fragment_lengths.get(agent_id, set()))
             if known:
                 lengths.add(128)
+            if agent_id in self._legacy_agents:
+                # Issue #14: a pre-upgrade piece could be any length
+                # the junction search would record today, so search
+                # them all. The existing hash budgets bound the work
+                # and fail closed (budget exhausted) where they cannot
+                # cover every length, so an unaligned final-piece
+                # split denies instead of passing unchecked. Prose
+                # windows cost nothing: the no-space-run prefilter in
+                # _junction_fragment_hits still applies.
+                lengths.update(range(_JUNCTION_MIN_FRAGMENT, 128))
 
             def examine_pair(
                 left,

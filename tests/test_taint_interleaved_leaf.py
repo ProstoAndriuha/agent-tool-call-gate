@@ -200,8 +200,9 @@ def test_benign_multi_field_writes_still_allow(allow_gate, parts):
 
 def test_legacy_rows_without_lengths_interleaved_aligned_denies(tmp_path):
     # Pre-upgrade rows have no stored fragment lengths (issue
-    # #14); the skip-junction searches at the 128 fallback, so an
-    # aligned interleaved split still denies after reopening.
+    # #14); the skip-junction searches every possible piece length
+    # for a legacy agent, so an aligned interleaved split still
+    # denies after reopening.
     with open(DEFAULT_POLICY) as handle:
         policy = yaml.safe_load(handle)
     policy["tools"]["update_row"]["action"] = "allow"
@@ -212,10 +213,36 @@ def test_legacy_rows_without_lengths_interleaved_aligned_denies(tmp_path):
     gate.close()
     connection = sqlite3.connect(tmp_path / "audit.db")
     connection.execute("ALTER TABLE taint DROP COLUMN fragment_len")
+    connection.execute("PRAGMA user_version=0")
     connection.commit()
     connection.close()
     reopened = Gate(str(policy_path), tmp_path / "audit.db")
     result = call(reopened, [CRED[:100], PROSE, CRED[100:]])
+    assert result.verdict == "deny"
+    reopened.close()
+
+
+def test_legacy_rows_unaligned_interleaved_denies(tmp_path):
+    # Issue #14, skip-junction shape: the split at 160 crosses
+    # inside the 72-char final piece, which the old 128-only
+    # fallback could not see around a benign leaf.
+    with open(DEFAULT_POLICY) as handle:
+        policy = yaml.safe_load(handle)
+    policy["tools"]["update_row"]["action"] = "allow"
+    policy_path = tmp_path / "policy-allow.yaml"
+    policy_path.write_text(yaml.safe_dump(policy))
+    gate = Gate(str(policy_path), tmp_path / "audit.db")
+    observe(gate, text=CRED)
+    gate.close()
+    connection = sqlite3.connect(tmp_path / "audit.db")
+    connection.execute("ALTER TABLE taint DROP COLUMN fragment_len")
+    connection.execute("PRAGMA user_version=0")
+    connection.commit()
+    connection.close()
+    reopened = Gate(str(policy_path), tmp_path / "audit.db")
+    result = call(
+        reopened, ["x" * 100 + CRED[:160], PROSE, CRED[160:] + "x" * 256]
+    )
     assert result.verdict == "deny"
     reopened.close()
 

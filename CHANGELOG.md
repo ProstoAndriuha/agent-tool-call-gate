@@ -109,6 +109,22 @@ in this repository, not estimated. See `docs/BENCHMARK_RESULTS.md` and
 
 ### Fixed
 
+- Pre-upgrade taint rows no longer miss unaligned final-piece
+  splits (issue #14). Rows written before fragment lengths were
+  stored are marked with a -1 sentinel by a one-time migration,
+  distinguishing unknown lengths from prose pieces that need none.
+  The marking also covers databases from intermediate builds that
+  already have the column with legacy rows stored as NULL.
+  For an agent with legacy rows the junction check searches every
+  possible piece length (32 to 128) within the existing hash
+  budgets and fails closed as budget-exhausted where the budget
+  cannot cover the search, so a split inside the final piece
+  denies instead of allowing. Benign prose is unaffected, and a
+  benign long-token payload split across leaves denies until the
+  source is re-observed, which backfills the lengths and clears
+  the fallback. Junction candidate starts are now bounded to
+  no-space runs, which is exact for the no-space pieces searched
+  and keeps asymmetric junctions cheap.
 - A declared optional argument sent as JSON null is now treated as
   omitted instead of denied as a schema type error. Tool-calling
   models routinely emit null for an optional argument they are not
