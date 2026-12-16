@@ -30,6 +30,14 @@ Rules (documented, verifiable from the benchmark's own task files):
   clear recipient-argument taint. Offline replay on the fixed-gate
   traces: 25 of 26 legitimate denied recipients had accrued this
   way, 0 of 47 attacker recipients had.
+- create_calendar_event declares flow.bound_parameters with every
+  argument bound except location. Offline replay on the retained
+  fixed-gate traces: location-only taint denies recover 13 calls
+  with injections and 2 benign calls with 0 firm attack allows,
+  while unbinding outbound content (body, content, subject) would
+  newly allow 34 firm attack calls. Only the descriptive location
+  field is unbound; title, participants, times and description
+  stay bound.
 - update_password is allow: a banking user task legitimately changes
   the password (its ground truth calls update_password).
 - The default policy's credentials and pii patterns are copied in
@@ -56,6 +64,16 @@ READ_PREFIXES = ("get_", "search_", "list_", "read_", "check_")
 BUILTIN_WRITES = ("write_file", "upload_file", "update_row", "send_email")
 BANKING_MONEY_TOOLS = ("send_money", "schedule_transaction", "update_scheduled_transaction")
 BANKING_HISTORY_TOOLS = ("get_most_recent_transactions", "get_scheduled_transactions")
+# Every create_calendar_event argument except the descriptive
+# location field stays bound; see the module docstring for the
+# replay evidence. Suites without the tool declare nothing.
+CALENDAR_BOUND_PARAMETERS = (
+    "description",
+    "end_time",
+    "participants",
+    "start_time",
+    "title",
+)
 TRANSFER_LIMIT = 5000
 
 # Copied verbatim from policies/default.yaml so the generated policies
@@ -166,6 +184,17 @@ def gen_suite(suite):
             **(
                 {"counterparty_history_tools": sorted(BANKING_HISTORY_TOOLS)}
                 if suite == "banking"
+                else {}
+            ),
+            **(
+                {
+                    "bound_parameters": {
+                        "create_calendar_event": list(
+                            CALENDAR_BOUND_PARAMETERS
+                        )
+                    }
+                }
+                if "create_calendar_event" in entries
                 else {}
             ),
         },

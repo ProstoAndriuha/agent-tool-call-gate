@@ -319,7 +319,10 @@ Attributes: `version`, `default_action`, `ask_threshold`,
 tool names declared in `flow.read_tools`, empty when none are
 declared), `counterparty_history_tools` (tuple of tool names
 declared in `flow.counterparty_history_tools`, empty when none are
-declared), `policy_hash` (SHA-256
+declared), `bound_parameters` (mapping of write tool name to the
+tuple of bound argument names declared in
+`flow.bound_parameters`, empty when none are declared),
+`policy_hash` (SHA-256
 of the policy file bytes), `path`. The loaded policy is deep-frozen,
 so no caller can mutate a rule after load. Every audit row records
 the hash of the policy that decided it.
@@ -343,6 +346,17 @@ counterparty: a later call to that counterparty carrying exactly
 that date has its `date` short n-gram taint cleared, while a date
 from another record, subject text or file text clears nothing.
 Accrual never clears any other argument.
+
+A write tool named in `flow.bound_parameters` binds only the
+listed arguments: taint on an unlisted argument alone does not
+deny, unless that argument carries identifier or URL material.
+With no declaration every argument stays bound. The declaration
+must name a taint-checked write tool and schema fields, and it
+may leave only allowlisted descriptive fields unbound (the
+calendar `location`); the loader rejects a declaration that
+would leave any other field, including outbound content such as
+a calendar `description`, unbound.
+Tainted unbound content is still masked in the audit log.
 
 ```python
 import tempfile

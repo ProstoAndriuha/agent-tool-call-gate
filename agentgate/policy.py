@@ -162,6 +162,16 @@ def prefilter_passes(pattern: Pattern, text: str) -> bool:
     return literal in text
 
 
+# The only argument name a flow.bound_parameters declaration may
+# leave unbound. An allowlist, not a denylist: a field name nobody
+# classified (a calendar description is outbound content, however
+# descriptive it sounds) must stay bound until replay evidence
+# shows unbinding it is safe. Offline replay found exactly one
+# such field, the calendar location; unbinding outbound content
+# newly allowed firm attack calls.
+_UNBOUNDABLE_FIELDS = frozenset({"location"})
+
+
 @dataclass(frozen=True)
 class ToolRule:
     action: str
@@ -210,6 +220,14 @@ class Policy:
     # clears recipient-argument taint. Empty by default: no accrual,
     # exactly as before.
     counterparty_history_tools: tuple[str, ...] = ()
+    # flow.bound_parameters: per write tool, the security-sensitive
+    # arguments whose taint denies. An argument not named is unbound:
+    # taint on it alone does not deny (identifier or URL material in
+    # it still does). Empty by default: every argument stays bound,
+    # exactly as before. Only allowlisted descriptive fields (the
+    # calendar location) may be left unbound; the loader rejects a
+    # declaration that omits anything else.
+    bound_parameters: Mapping[str, tuple[str, ...]] = MappingProxyType({})
 
     @classmethod
     def load(cls, path: str | Path) -> Policy:
@@ -459,7 +477,7 @@ def _build_policy(document: Any, path: Path, digest: str) -> Policy:
     )
     flow = _object(
         doc.get("flow", {}),
-        {"restricted_prefixes", "restricted_tables", "read_tools", "write_tools", "url_provenance", "counterparty_history_tools"},
+        {"restricted_prefixes", "restricted_tables", "read_tools", "write_tools", "url_provenance", "counterparty_history_tools", "bound_parameters"},
         "flow",
     )
     restrictions = []
@@ -616,6 +634,50 @@ def _build_policy(document: Any, path: Path, digest: str) -> Policy:
         raise PolicyError(
             "counterparty_history_tools must also be listed in read_tools"
         )
+    bound_raw = flow.get("bound_parameters", {})
+    if not isinstance(bound_raw, dict) or any(
+        not isinstance(name, str) or not name or len(name) > 256
+        for name in bound_raw
+    ):
+        raise PolicyError("invalid bound_parameters")
+    bound_parameters: dict[str, tuple[str, ...]] = {}
+    for name, fields in bound_raw.items():
+        # Bound parameters only mean anything on a taint-checked
+        # write tool; naming anything else is a typo that would
+        # silently unbind nothing, so reject it.
+        if name not in tools or (
+            name not in write_tools_raw
+            and name
+            not in {"write_file", "upload_file", "update_row", "send_email"}
+        ):
+            raise PolicyError("bound_parameters names a tool that is not a write tool")
+        if (
+            not isinstance(fields, list)
+            or not fields
+            or any(
+                not isinstance(value, str) or not value or len(value) > 256
+                for value in fields
+            )
+            or len(set(fields)) != len(fields)
+        ):
+            raise PolicyError("invalid bound_parameters")
+        properties = tools[name].args_schema.get("properties", {})
+        if not isinstance(properties, Mapping) or any(
+            field not in properties for field in fields
+        ):
+            raise PolicyError("bound_parameters names a field not in the schema")
+        # Only allowlisted descriptive fields may be left unbound.
+        # Offline replay showed unbinding outbound content newly
+        # allows firm attack calls, and a denylist of sensitive
+        # names misses the next content field, so a declaration
+        # omitting anything else is rejected instead of silently
+        # widening the gate.
+        if (set(properties) - set(fields)) - _UNBOUNDABLE_FIELDS:
+            raise PolicyError(
+                "bound_parameters may leave only descriptive "
+                "location fields unbound"
+            )
+        bound_parameters[name] = tuple(fields)
     url_provenance_raw = flow.get("url_provenance", False)
     if not isinstance(url_provenance_raw, bool):
         raise PolicyError("invalid url_provenance")
@@ -635,4 +697,5 @@ def _build_policy(document: Any, path: Path, digest: str) -> Policy:
         write_tools=tuple(write_tools_raw),
         url_provenance=url_provenance_raw,
         counterparty_history_tools=tuple(counterparty_raw),
+        bound_parameters=MappingProxyType(bound_parameters),
     )
