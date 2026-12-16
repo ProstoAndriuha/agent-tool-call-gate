@@ -128,9 +128,9 @@ def test_observation_hashes_match_distinct_first_on_repetitive_input(tmp_path):
 
 
 # C2: the joined (K7) check shares the call-wide 500-hash budget with
-# the leaf and decode phases. Its spend must be subtracted from the
-# remaining budget before the decode phase runs, or one call can
-# compute more than 500 hashes in total.
+# the leaf phase. The decode phase has its own budgets (issue #18),
+# so joined spend no longer subtracts from it; this pins both the
+# joined accounting and the decode budget sizes for one leaf.
 
 def test_joined_check_spend_is_subtracted_from_decode_budget(tmp_path):
     import agentgate.taint as taint_mod
@@ -213,13 +213,15 @@ def test_joined_check_spend_is_subtracted_from_decode_budget(tmp_path):
             taint_mod._pair_shingle_hits,
         ) = orig_junction_hits
     assert len(rr_calls) == 4  # leaf frag/shingle, decode frag/shingle
-    leaf_spent = rr_calls[0][3] + rr_calls[1][3]
     joined_spent = (
         counter["n"] - sum(call[3] for call in rr_calls) - junction_spent["n"]
     )
     assert joined_spent > 0  # the scenario must exercise the joined check
-    assert rr_calls[2][1] == 500 - leaf_spent - joined_spent
-    assert counter["n"] <= 510 + junction_spent["n"]
+    # One leaf with decoded readings: the decode budgets are their
+    # per-leaf allowances times two (base plus one leaf), whatever
+    # the leaf and joined phases spent from the shared budget.
+    assert rr_calls[2][1] == 4096
+    assert rr_calls[3][1] == 16384
     gate.close()
 
 

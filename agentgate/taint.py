@@ -204,6 +204,25 @@ _PRIOR_DECODE_HASH_BUDGET_CAP = 458752
 # joined text costs about 65 per sequence that reaches hashing.
 _JOIN_DECODE_BUDGET = 100
 _JOIN_DECODE_HEADROOM = 200
+# Leaf decode phase budgets (issue #18): the phase used to spend
+# only what was left of the shared 500-hash budget, so filler in
+# one leaf diluted it twice over, first in the leaf phase and then
+# across the many decoded variants each carrying the whole filler,
+# and an encoded prose payload after four filler sentences
+# allowed. The phase now has its own budgets, separate for the
+# fragment and shingle families so neither starves the other (the
+# fragment spend used to consume the remainder before the shingle
+# check that carries prose evidence ran), scaling per leaf with
+# decoded readings and capped absolutely, like the junction
+# budgets (issue #17). Measured per leaf on 16 Dec 2026: at most
+# about 1,120 fragment and 6,584 shingle hashes across the encoded
+# prose, benign blob and quoted-span shapes, so the allowances
+# cover a whole leaf with headroom. Past a cap the call fails
+# closed rather than passing unchecked readings.
+_DECODE_FRAGMENT_BUDGET = 2048
+_DECODE_FRAGMENT_BUDGET_CAP = 65536
+_DECODE_SHINGLE_BUDGET = 8192
+_DECODE_SHINGLE_BUDGET_CAP = 262144
 # Top-level argument keys whose values are outbound payload. The joined
 # (K7) check runs only on these: a destination leaf (path, table, to)
 # is not exfiltrated content, and its words must never complete a
@@ -3126,16 +3145,16 @@ class TaintStore:
         # match counts only when the value relays no user-named
         # content (fix 4) or is neither named in the task nor
         # anchored to something the task names (fix 3). This block
-        # runs BEFORE the decode phase below: the decode phase is
-        # opportunistic and may spend the whole remaining budget,
-        # which used to starve these deterministic checks (a long
-        # subject drained the budget, so the identifier check never
-        # ran and a tainted send_money was allowed; see the
-        # fixed-gate failure analysis, section 9). The weak checks
-        # are cheap (one hash per identifier, a handful per short
-        # gram) and run first, so the decode phase gets only what is
-        # left. The leaf and joined phases still run first, so their
-        # exhaustion still fails the call closed.
+        # runs BEFORE the decode phase below: the decode phase used
+        # to spend the whole remaining shared budget, which starved
+        # these deterministic checks (a long subject drained the
+        # budget, so the identifier check never ran and a tainted
+        # send_money was allowed; see the fixed-gate failure
+        # analysis, section 9). The weak checks are cheap (one hash
+        # per identifier, a handful per short gram) and run first;
+        # the decode phase now has its own budgets (issue #18) and
+        # cannot drain theirs. The leaf and joined phases still run
+        # first, so their exhaustion still fails the call closed.
         if self._user_task and not exhausted and remaining > 0:
             anchored = self._anchored.get(agent_id, set())
             for key, leaf_list in key_leaves.items():
@@ -3247,36 +3266,56 @@ class TaintStore:
         # Decode readings (K1) phase: the same fragment/shingle check
         # on each leaf's decoded readings. Separate from the leaf
         # phase because the leaf phase's exact 500-hash boundary pins
-        # the per-leaf hash count. Opportunistic: it spends only the
-        # remaining budget, and running out does NOT mark the call
-        # exhausted (the call is still as safe as the baseline leaf
-        # and joined checks). A match here taints the key exactly
-        # like a leaf-phase match. The weak checks above already ran,
-        # so this phase spends only what is left after them.
-        if not exhausted and remaining > 0:
+        # the per-leaf hash count, and on its own budgets (issue
+        # #18): spending only the shared remainder let filler in one
+        # leaf dilute the check until an encoded prose payload after
+        # it allowed, and the fragment family consumed the remainder
+        # before the shingle family ran. The budgets scale per leaf
+        # with decoded readings, are capped absolutely, and running
+        # out marks the call exhausted, so unchecked readings never
+        # pass as clean. The weak checks above already ran and this
+        # phase cannot drain their budget. A match here taints the
+        # key exactly like a leaf-phase match.
+        if not exhausted:
             decoded_triples = []
+            seen_triples: set[tuple[str, str]] = set()
+            decoded_leaf_count = 0
             for key, value in arguments.items():
                 for leaf in leaves(value):
-                    for variant in _decoded_variants(leaf):
-                        decoded_triples.append((key, variant))
+                    variants = _decoded_variants(leaf)
+                    if variants:
+                        decoded_leaf_count += 1
+                    for variant in variants:
+                        triple = (key, variant)
+                        if triple not in seen_triples:
+                            seen_triples.add(triple)
+                            decoded_triples.append(triple)
             if decoded_triples and known:
+                budget = min(
+                    _DECODE_FRAGMENT_BUDGET_CAP,
+                    _DECODE_FRAGMENT_BUDGET * (decoded_leaf_count + 1),
+                )
                 streams = [
                     (key, fingerprints(variant, 10**9))
                     for key, variant in decoded_triples
                 ]
-                items, _, spent = _round_robin(streams, remaining)
-                remaining -= spent
+                items, frag_exhausted, _ = _round_robin(streams, budget)
+                exhausted = exhausted or frag_exhausted
                 for key, fingerprint in items:
                     if fingerprint in known:
                         strong_hits.setdefault(key, set()).add(fingerprint)
-            if decoded_triples and known_shingles and remaining > 0:
+            if decoded_triples and known_shingles and not exhausted:
+                budget = min(
+                    _DECODE_SHINGLE_BUDGET_CAP,
+                    _DECODE_SHINGLE_BUDGET * (decoded_leaf_count + 1),
+                )
                 hits: dict[str, set[str]] = {}
                 streams = [
                     (key, shingles(variant, 10**9))
                     for key, variant in decoded_triples
                 ]
-                items, _, spent = _round_robin(streams, remaining)
-                remaining -= spent
+                items, shingle_exhausted, _ = _round_robin(streams, budget)
+                exhausted = exhausted or shingle_exhausted
                 for key, fingerprint in items:
                     if fingerprint in known_shingles:
                         matched = hits.setdefault(key, set())

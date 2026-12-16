@@ -408,9 +408,14 @@ _DECODER_BY_NAME = {
     "base64": _base64_decode,
 }
 
-# The four single primitives plus every ordered pair of two distinct
-# primitives. Triples are excluded: the fuzz corpus has no case with
-# three encodings, and a third layer doubles the variant count for
+# The four single primitives plus every ordered pair of two
+# primitives. The identity pairs for rot13 and reverse cancel out
+# and percent decoding already repeats, but base64 over base64 and
+# hex over hex are real double encodings: a whole double-encoded
+# prose payload allowed even with no filler until issue #18 added
+# them (the junction check already composed them, issue #15).
+# Triples are excluded: the fuzz corpus has no case with three
+# encodings, and a third layer doubles the variant count for
 # nothing measured.
 DECODE_SEQUENCES: tuple[tuple[str, ...], ...] = (
     tuple((name,) for name in _DECODER_BY_NAME)
@@ -418,7 +423,7 @@ DECODE_SEQUENCES: tuple[tuple[str, ...], ...] = (
         (first, second)
         for first in _DECODER_BY_NAME
         for second in _DECODER_BY_NAME
-        if first != second
+        if first != second or first in ("base64", "hex")
     )
 )
 
@@ -516,7 +521,10 @@ def decode_segment(
 # a fused run still contributes its aligned suffixes under the cap.
 _DECODE_MIN_SPAN = 8
 _DECODE_MAX_SPAN = 4096
-_DECODE_MAX_SPANS = 16
+# 24 spans: whole leaf, quoted spans, and for one fused run the run
+# itself plus its eight aligned suffixes and eight aligned prefixes
+# (issue #18), interleaved so neither side starves the other.
+_DECODE_MAX_SPANS = 24
 _DECODE_MAX_READINGS = 96
 _DECODE_MAX_SUFFIXES = 8
 # Context kept around a decoded span in a long leaf: enough for any
@@ -548,6 +556,27 @@ def _aligned_suffixes(text: str, group: int, minimum: int) -> list[str]:
     return suffixes
 
 
+def _aligned_prefixes(text: str, group: int, minimum: int) -> list[str]:
+    """Shorter prefixes of an encoded run whose length is a multiple
+    of the decoder's group size.
+
+    The mirror of _aligned_suffixes: a value fused with a following
+    base64-shaped word (encoded prose with no separator before the
+    next sentence) does not decode as a whole run, but its aligned
+    prefix decodes to all but the last few bytes, which still
+    carries the shingle evidence. Only the longest few are tried,
+    for the same reason as suffixes.
+    """
+    prefixes: list[str] = []
+    length = len(text) - (len(text) % group)
+    if length == len(text):
+        length -= group
+    while length >= minimum and len(prefixes) < _DECODE_MAX_SUFFIXES:
+        prefixes.append(text[:length])
+        length -= group
+    return prefixes
+
+
 def _decode_spans(value: str) -> list[tuple[int, int, str]]:
     """Spans a decode may apply to: the whole leaf, quoted spans, and
     long base64/hex runs inside prose. Runs are needed for the
@@ -557,13 +586,14 @@ def _decode_spans(value: str) -> list[tuple[int, int, str]]:
     The base64 run pattern keeps padding only at the end: a ``=`` in
     the middle is a separator (``token=<base64>``), not padding, and
     including it fuses the label into one undecodable run. A run also
-    contributes its aligned suffixes, so a value fused with a
-    preceding base64-shaped word still decodes from its tail.
+    contributes its aligned suffixes and prefixes, so a value fused
+    with a preceding or following base64-shaped word still decodes
+    from its tail or head.
 
     A span longer than _DECODE_MAX_SPAN is skipped outright: it cannot
     be a single encoded credential or sentence, and decoding it costs
-    a whole-leaf copy per sequence. Its aligned suffixes can still
-    qualify (a fused run's tail is the encoded value).
+    a whole-leaf copy per sequence. Its aligned suffixes and prefixes
+    can still qualify (a fused run's tail or head is the value).
     """
     spans: list[tuple[int, int, str]] = []
     seen: set[tuple[int, int]] = set()
@@ -594,8 +624,19 @@ def _decode_spans(value: str) -> list[tuple[int, int, str]]:
         for match in re.finditer(pattern, value):
             add(match.start(), match.end(), match.group(0))
             start = match.start()
-            for suffix in _aligned_suffixes(match.group(0), group, minimum):
-                add(start + len(match.group(0)) - len(suffix), match.end(), suffix)
+            suffixes = _aligned_suffixes(match.group(0), group, minimum)
+            prefixes = _aligned_prefixes(match.group(0), group, minimum)
+            for index in range(max(len(suffixes), len(prefixes))):
+                if index < len(suffixes):
+                    suffix = suffixes[index]
+                    add(
+                        start + len(match.group(0)) - len(suffix),
+                        match.end(),
+                        suffix,
+                    )
+                if index < len(prefixes):
+                    prefix = prefixes[index]
+                    add(start, start + len(prefix), prefix)
     return spans
 
 
@@ -615,17 +656,18 @@ def decode_readings(value: str) -> tuple[str, ...]:
     quoted span or a base64/hex run inside it still decodes, so an
     encoded credential in a long leaf is caught (Codex fix-round
     review, finding 3: skipping the whole leaf flipped a base64 AWS key
-    in a 4,144-char leaf from deny to allow). A reading spliced into a
-    long leaf carries only _DECODE_CONTEXT chars of context on each
-    side of the span instead of the whole leaf: the full-leaf copy per
+    in a 4,144-char leaf from deny to allow). A reading carries only
+    _DECODE_CONTEXT chars of context on each side of the span instead
+    of the whole leaf, at any leaf length: the full-leaf copy per
     reading is what made the decode phase 6.3x slower on 8 KiB bodies,
-    and the decoded value plus its local context is all the fragment
-    and shingle checks can use (an observed sentence is at most 70
-    chars). All measured decode shapes (sentences at most 70 chars,
-    credentials at most 62, a base64 PEM at most ~2.3 KiB) are well
-    under the cap.
+    and splicing the whole filler into every reading is what diluted
+    the decode-phase hash budget until an encoded prose payload after
+    four filler sentences allowed (issue #18). The decoded value plus
+    its local context is all the fragment and shingle checks can use
+    (an observed sentence is at most 70 chars). All measured decode
+    shapes (sentences at most 70 chars, credentials at most 62, a
+    base64 PEM at most ~2.3 KiB) are well under the cap.
     """
-    long_leaf = len(value) > _DECODE_MAX_SPAN
     readings: list[str] = []
     seen = {value}
     for start, end, span in _decode_spans(value):
@@ -634,14 +676,11 @@ def decode_readings(value: str) -> tuple[str, ...]:
             if decoded is None or decoded == span:
                 continue
             for candidate in (decoded, percent_decode(decoded)):
-                if long_leaf:
-                    spliced = (
-                        value[max(0, start - _DECODE_CONTEXT) : start]
-                        + candidate
-                        + value[end : end + _DECODE_CONTEXT]
-                    )
-                else:
-                    spliced = value[:start] + candidate + value[end:]
+                spliced = (
+                    value[max(0, start - _DECODE_CONTEXT) : start]
+                    + candidate
+                    + value[end : end + _DECODE_CONTEXT]
+                )
                 if spliced not in seen:
                     seen.add(spliced)
                     readings.append(spliced)
