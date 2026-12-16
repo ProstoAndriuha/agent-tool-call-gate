@@ -4,7 +4,7 @@ All notable changes to agent-tool-call-gate. Every number below is measured
 in this repository, not estimated. See `docs/BENCHMARK_RESULTS.md` and
 `docs/FUZZ_RESULTS.md` for the full records.
 
-## Unreleased
+## 0.3.0 - 2026-12-16
 
 ### Added
 

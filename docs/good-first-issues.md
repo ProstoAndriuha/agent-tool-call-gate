@@ -110,7 +110,12 @@ the stdio section).
 
 ---
 
-## 5. Pin the CHANGELOG version heading to pyproject.toml
+## 5. Pin the CHANGELOG version heading to pyproject.toml (done)
+
+**Status:** Done. `tests/test_version.py` now pins the latest
+`## X.Y.Z` heading in `CHANGELOG.md` to `pyproject.toml` as well
+as `agentgate.__version__`. The original problem statement below
+is kept for the record.
 
 **Problem:** `tests/test_version.py` pins `agentgate.__version__` to
 the version in `pyproject.toml` (currently 0.2.0), but nothing pins
