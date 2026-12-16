@@ -109,6 +109,32 @@ in this repository, not estimated. See `docs/BENCHMARK_RESULTS.md` and
 
 ### Fixed
 
+- Junction hash budgets scale with the junctions and pairs
+  examined, under absolute caps (issue #17). Measurement first:
+  fixed budgets denied benign multi-leaf writes from 6 distinct
+  hex fields, 8 distinct base64 or long-token fields, 16
+  identical long-token fields, and 4 long-token fields when five
+  extra credentials of varying lengths had been observed; the
+  consecutive junction decode budget bound first, then the
+  skip-junction decode budget. Each budget is now its old value
+  as a base plus a per-unit allowance (the exact worst crossing
+  candidate count for raw search; a measured encoded-reading
+  allowance growing with the distinct fragment lengths
+  searched), capped absolutely at 1,966,080 hashes in total
+  across the three checks, and identical junction and pair
+  searches are cached within a call so templated fields repeat
+  one search. Encoded readings also no longer hash shingles
+  when no shingle evidence exists. After: 16 distinct hex,
+  base64 and long-token fields allow (about 1.7 s, 1.1 s and
+  0.7 s per call on this VM), 64 identical long-token fields
+  allow, 8 long-token fields allow at seven observed fragment
+  lengths, and 32 distinct hex fields still deny
+  `taint:budget_exhausted` at the caps. Distinct prose fields
+  remain bound by the shared 500-hash leaf and joined budget:
+  16 fields of about 110 chars allow, 24 deny, pinned as the
+  documented operating limit for that shape. The frozen
+  benchmark is unchanged: 0 of 58 attacks leaked, 0 of 34
+  benign denied.
 - Prose shingle evidence at a junction flanked by a very long
   word is no longer lost (issue #16). Word context at a junction
   was 256 chars either side and a word cut by that window was

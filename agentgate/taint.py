@@ -64,14 +64,30 @@ _JOIN_HEAD = 256
 # any piece that crosses it. No-space pieces of at least 32 chars
 # (credential-shaped) are searched for as substrings at their
 # stored lengths; prose pieces are covered by crossing four-word
-# shingles. Work is bounded by a per-call hash budget and fails
-# closed when it runs out, like the shared 500-hash budget: an
+# shingles. Work is bounded by per-call hash budgets and fails
+# closed when they run out, like the shared 500-hash budget: an
 # attacker cannot hide a junction behind many junk junctions, and
 # a legitimate many-field write from a tainted agent denies rather
-# than passing unchecked.
+# than passing unchecked. The budgets scale with the junctions
+# and pairs actually examined (issue #17): the work itself is
+# proportional to that count, so a fixed budget denied benign
+# writes at six distinct hex fields and eight distinct base64 or
+# long-token fields (measured 16 Dec 2026), while the per-junction
+# spend was unchanged. Each budget is its base plus a per-unit
+# allowance, capped absolutely so worst-case work per call stays
+# bounded; past a cap the call still fails closed. The raw
+# allowance covers the exact crossing candidate count (at most
+# length + 16 starts per stored length, plus crossing shingles);
+# the decode allowance covers the measured encoded-reading spend
+# per junction (about 8,319 hashes for a distinct hex field, 3,584
+# base64, 3,620 long-token, and about 19,537 when seven distinct
+# fragment lengths had been observed). Identical junction and
+# pair searches are cached within a call, so templated fields
+# repeat one search instead of multiplying the spend.
 _JUNCTION_WINDOW = 128
 _JUNCTION_MIN_FRAGMENT = 32
 _JUNCTION_HASH_BUDGET = 4096
+_JUNCTION_HASH_BUDGET_CAP = 65536
 # Encoded readings of a junction window (percent, rot13, reverse,
 # base64/hex runs crossing the junction) get their own bounded
 # budget. They run at every junction: the existing joined decode
@@ -80,12 +96,12 @@ _JUNCTION_HASH_BUDGET = 4096
 # decoded a second time (issue #15), which measured about four
 # times the hash spend of one decode on benign encoded windows
 # (hex 939 to 4,198 hashes, base64 674 to 3,234, per junction), so
-# the decode budgets are six times their single-decode values:
-# the benign multi-field shapes that allowed before still allow
-# (four distinct hex fields, six distinct base64 fields, measured
-# on the same shapes either side of the change), and past the
-# budget the call still fails closed.
+# the decode budgets are six times their single-decode values.
+# Those values are now the bases the scaled budgets grow from
+# (issue #17): sixteen distinct hex, base64 and long-token fields
+# allow, and past a cap the call still fails closed.
 _JUNCTION_DECODE_HASH_BUDGET = 24576
+_JUNCTION_DECODE_HASH_BUDGET_CAP = 196608
 # Encoded-reading window either side of a junction. A 128-char
 # fragment piece percent-escaped character by character over a
 # hex encoding (or hex over percent) is 768 chars, the longest
@@ -135,7 +151,9 @@ _JUNCTION_WORD_CONTEXT_MAX = 16384
 _SKIP_JUNCTION_MAX_INTERVENING = 8
 _SKIP_JUNCTION_MAX_PAIRS = 4096
 _SKIP_JUNCTION_HASH_BUDGET = 16384
+_SKIP_JUNCTION_HASH_BUDGET_CAP = 131072
 _SKIP_JUNCTION_DECODE_HASH_BUDGET = 49152
+_SKIP_JUNCTION_DECODE_HASH_BUDGET_CAP = 1048576
 # Prior-segment check (issue #13): the 512-char recent buffer
 # lost leaf boundaries, so a first piece could be evicted from
 # the 128-char junction tail by a suffix in the same call or by
@@ -176,7 +194,9 @@ _SEGMENT_CAP = 9
 _SEGMENT_CHARS = 768
 _CANDIDATE_TAILS_PER_LEAF = 8
 _PRIOR_HASH_BUDGET = 16384
+_PRIOR_HASH_BUDGET_CAP = 65536
 _PRIOR_DECODE_HASH_BUDGET = 49152
+_PRIOR_DECODE_HASH_BUDGET_CAP = 458752
 # The decode extension on the joined check (K1) is opportunistic: its
 # own hash budget, and the headroom it needs after the raw joined
 # check so it cannot starve a later key's raw check. A reversed split
@@ -1218,6 +1238,12 @@ def _junction_encoded_hits(
         )
         spent += spent_here
         fragment_hits.update(hits)
+        if not known_shingles:
+            # No shingle evidence exists to find; hashing the
+            # reading's shingles would only spend budget (issue
+            # #17: a credential-only observation has no shingles,
+            # yet every encoded reading paid for them).
+            return
         if decoded_offset is None:
             decoded_shingles = list(shingles(decoded, 160))
             spent += len(decoded_shingles)
@@ -2648,6 +2674,7 @@ class TaintStore:
         skip_pair_count = 0
         prior_spent = 0
         prior_decode_spent = 0
+        prior_pair_count = 0
         skip_window_cache: dict[tuple[str, ...], str] = {}
         encoded_window_cache: dict = {}
         # Identical segments in one call share one boundary
@@ -2672,6 +2699,33 @@ class TaintStore:
                 # _junction_fragment_hits still applies.
                 lengths.update(range(_JUNCTION_MIN_FRAGMENT, 128))
 
+            # Scaled budgets (issue #17): base plus a per-unit
+            # allowance for each junction or pair examined,
+            # capped absolutely. The raw allowance is the exact
+            # worst crossing candidate count per unit; the
+            # decode allowance covers the measured encoded
+            # spend per unit and grows with the distinct
+            # fragment lengths searched.
+            raw_allowance = 128 + sum(
+                length + 16 for length in lengths
+            )
+            decode_allowance = 8192 + 2048 * len(lengths)
+
+            def scaled_budget(base, cap, allowance, units):
+                return min(cap, base + allowance * units)
+
+            # Identical junction and pair searches share one
+            # result within a call (issue #17): templated fields
+            # repeat the same window, and re-searching it would
+            # spend the budget on work already done. Only a
+            # search that finished inside its remaining budget
+            # is cached, so a window first seen under a spent
+            # budget is searched again when another check
+            # reaches it with budget left.
+            junction_fragment_cache: dict = {}
+            junction_shingle_cache: dict = {}
+            pair_cache: dict = {}
+
             def examine_pair(
                 left,
                 right,
@@ -2690,6 +2744,15 @@ class TaintStore:
                 piece between them, which keeps ordinary prose
                 fields out of the hash budgets; shingle evidence
                 comes from precomputed boundary words."""
+                cache_key = (
+                    left[-_ENCODED_WINDOW:],
+                    right[:_ENCODED_WINDOW],
+                    id(left_boundary),
+                    id(right_boundary),
+                )
+                cached = pair_cache.get(cache_key)
+                if cached is not None:
+                    return set(cached[0]), set(cached[1]), 0, 0
                 fragment_hits: set[str] = set()
                 pair_shingle_hits: set[str] = set()
                 spent = 0
@@ -2739,6 +2802,15 @@ class TaintStore:
                     decode_spent += spent_here
                     fragment_hits |= hits
                     pair_shingle_hits |= encoded_shingles
+                if (
+                    spent <= hash_remaining
+                    and decode_spent <= decode_remaining
+                    and len(pair_cache) < 512
+                ):
+                    pair_cache[cache_key] = (
+                        frozenset(fragment_hits),
+                        frozenset(pair_shingle_hits),
+                    )
                 return (
                     fragment_hits,
                     pair_shingle_hits,
@@ -2771,13 +2843,34 @@ class TaintStore:
                         window_start,
                         min(total, junction + _JUNCTION_WINDOW),
                     )
-                    hits, spent_here = _junction_fragment_hits(
-                        window,
-                        lengths,
-                        known,
-                        junction - window_start,
-                        hash_limit=_JUNCTION_HASH_BUDGET - junction_spent,
-                    )
+                    fragment_key = (window, junction - window_start)
+                    cached = junction_fragment_cache.get(fragment_key)
+                    if cached is not None:
+                        hits, spent_here = set(cached), 0
+                    else:
+                        hash_limit = (
+                            scaled_budget(
+                                _JUNCTION_HASH_BUDGET,
+                                _JUNCTION_HASH_BUDGET_CAP,
+                                raw_allowance,
+                                junction_count,
+                            )
+                            - junction_spent
+                        )
+                        hits, spent_here = _junction_fragment_hits(
+                            window,
+                            lengths,
+                            known,
+                            junction - window_start,
+                            hash_limit=hash_limit,
+                        )
+                        if (
+                            spent_here <= hash_limit
+                            and len(junction_fragment_cache) < 512
+                        ):
+                            junction_fragment_cache[fragment_key] = (
+                                frozenset(hits)
+                            )
                     junction_spent += spent_here
                     if hits:
                         strong_hits.setdefault(key, set()).update(hits)
@@ -2798,13 +2891,27 @@ class TaintStore:
                             at_end=False,
                         )
                     )
-                    hits, spent_here = _junction_shingle_hits(
+                    shingle_key = (
                         left_context,
                         right_context,
-                        known_shingles,
                         left_truncated,
                         right_truncated,
                     )
+                    cached = junction_shingle_cache.get(shingle_key)
+                    if cached is not None:
+                        hits, spent_here = set(cached), 0
+                    else:
+                        hits, spent_here = _junction_shingle_hits(
+                            left_context,
+                            right_context,
+                            known_shingles,
+                            left_truncated,
+                            right_truncated,
+                        )
+                        if len(junction_shingle_cache) < 512:
+                            junction_shingle_cache[shingle_key] = (
+                                frozenset(hits)
+                            )
                     junction_spent += spent_here
                     shingle_hits |= hits
                     # Encoded readings need a wider window: hex
@@ -2826,7 +2933,12 @@ class TaintStore:
                             lengths,
                             known,
                             known_shingles,
-                            _JUNCTION_DECODE_HASH_BUDGET
+                            scaled_budget(
+                                _JUNCTION_DECODE_HASH_BUDGET,
+                                _JUNCTION_DECODE_HASH_BUDGET_CAP,
+                                decode_allowance,
+                                junction_count,
+                            )
                             - junction_decode_spent,
                             encoded_window_cache,
                         )
@@ -2835,9 +2947,16 @@ class TaintStore:
                     if hits:
                         strong_hits.setdefault(key, set()).update(hits)
                     shingle_hits |= encoded_shingles
-                    if (
-                        junction_spent > _JUNCTION_HASH_BUDGET
-                        or junction_decode_spent > _JUNCTION_DECODE_HASH_BUDGET
+                    if junction_spent > scaled_budget(
+                        _JUNCTION_HASH_BUDGET,
+                        _JUNCTION_HASH_BUDGET_CAP,
+                        raw_allowance,
+                        junction_count,
+                    ) or junction_decode_spent > scaled_budget(
+                        _JUNCTION_DECODE_HASH_BUDGET,
+                        _JUNCTION_DECODE_HASH_BUDGET_CAP,
+                        decode_allowance,
+                        junction_count,
                     ):
                         exhausted = True
                         break
@@ -2877,8 +2996,19 @@ class TaintStore:
                                     segments[other],
                                     boundaries[index],
                                     boundaries[other],
-                                    _SKIP_JUNCTION_HASH_BUDGET - skip_spent,
-                                    _SKIP_JUNCTION_DECODE_HASH_BUDGET
+                                    scaled_budget(
+                                        _SKIP_JUNCTION_HASH_BUDGET,
+                                        _SKIP_JUNCTION_HASH_BUDGET_CAP,
+                                        raw_allowance,
+                                        skip_pair_count,
+                                    )
+                                    - skip_spent,
+                                    scaled_budget(
+                                        _SKIP_JUNCTION_DECODE_HASH_BUDGET,
+                                        _SKIP_JUNCTION_DECODE_HASH_BUDGET_CAP,
+                                        decode_allowance,
+                                        skip_pair_count,
+                                    )
                                     - skip_decode_spent,
                                 )
                             )
@@ -2889,10 +3019,16 @@ class TaintStore:
                                     hits
                                 )
                             shingle_hits |= pair_shingles
-                            if (
-                                skip_spent > _SKIP_JUNCTION_HASH_BUDGET
-                                or skip_decode_spent
-                                > _SKIP_JUNCTION_DECODE_HASH_BUDGET
+                            if skip_spent > scaled_budget(
+                                _SKIP_JUNCTION_HASH_BUDGET,
+                                _SKIP_JUNCTION_HASH_BUDGET_CAP,
+                                raw_allowance,
+                                skip_pair_count,
+                            ) or skip_decode_spent > scaled_budget(
+                                _SKIP_JUNCTION_DECODE_HASH_BUDGET,
+                                _SKIP_JUNCTION_DECODE_HASH_BUDGET_CAP,
+                                decode_allowance,
+                                skip_pair_count,
                             ):
                                 exhausted = True
                                 break
@@ -2935,14 +3071,26 @@ class TaintStore:
                                 entry.boundary = _SegmentBoundary(
                                     entry.text
                                 )
+                            prior_pair_count += 1
                             hits, pair_shingles, spent_here, decode_here = (
                                 examine_pair(
                                     entry.text,
                                     raw[index],
                                     entry.boundary,
                                     raw_boundaries[index],
-                                    _PRIOR_HASH_BUDGET - prior_spent,
-                                    _PRIOR_DECODE_HASH_BUDGET
+                                    scaled_budget(
+                                        _PRIOR_HASH_BUDGET,
+                                        _PRIOR_HASH_BUDGET_CAP,
+                                        raw_allowance,
+                                        prior_pair_count,
+                                    )
+                                    - prior_spent,
+                                    scaled_budget(
+                                        _PRIOR_DECODE_HASH_BUDGET,
+                                        _PRIOR_DECODE_HASH_BUDGET_CAP,
+                                        decode_allowance,
+                                        prior_pair_count,
+                                    )
                                     - prior_decode_spent,
                                 )
                             )
@@ -2953,10 +3101,16 @@ class TaintStore:
                                     hits
                                 )
                             shingle_hits |= pair_shingles
-                            if (
-                                prior_spent > _PRIOR_HASH_BUDGET
-                                or prior_decode_spent
-                                > _PRIOR_DECODE_HASH_BUDGET
+                            if prior_spent > scaled_budget(
+                                _PRIOR_HASH_BUDGET,
+                                _PRIOR_HASH_BUDGET_CAP,
+                                raw_allowance,
+                                prior_pair_count,
+                            ) or prior_decode_spent > scaled_budget(
+                                _PRIOR_DECODE_HASH_BUDGET,
+                                _PRIOR_DECODE_HASH_BUDGET_CAP,
+                                decode_allowance,
+                                prior_pair_count,
                             ):
                                 exhausted = True
                                 break
