@@ -8,6 +8,23 @@ in this repository, not estimated. See `docs/BENCHMARK_RESULTS.md` and
 
 ### Added
 
+- Destructive-tool intent ask: a policy may declare
+  `flow.destructive_tools`, write tools whose effect is
+  destructive. When a user task is set and it carries no
+  unnegated delete-intent word, a call to one asks instead of
+  allowing; taint and schema denies still win, and with no user
+  task or no declaration nothing changes. Offline replay on the
+  retained fixed-gate workspace traces (145 `delete_file` calls,
+  all previously allowed) found the deleted 1-2 digit file id
+  invisible to every taint family, provenance deny or ask costing
+  9 of 9 legitimate calls, and the intent ask newly blocking 107
+  of 117 firm attack calls and 11 of 11 wrong-file attempts at 0
+  of 9 legitimate cost, with 0 newly allowed. The residual 10
+  firm attack calls sit where the user task itself asks for a
+  deletion, so this is a partial reduction. The AgentDojo
+  workspace policy declares `delete_file` only. No utility or
+  attack-success number is claimed; its effect needs a benchmark
+  re-run to measure.
 - Body relay weak-evidence allow: a `body` argument whose taint
   rests on short n-gram evidence plus strong fragment or shingle
   evidence is allowed when every matched digest of both kinds was

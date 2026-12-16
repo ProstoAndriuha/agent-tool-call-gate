@@ -322,6 +322,8 @@ declared in `flow.counterparty_history_tools`, empty when none are
 declared), `bound_parameters` (mapping of write tool name to the
 tuple of bound argument names declared in
 `flow.bound_parameters`, empty when none are declared),
+`destructive_tools` (tuple of write tool names declared in
+`flow.destructive_tools`, empty when none are declared),
 `policy_hash` (SHA-256
 of the policy file bytes), `path`. The loaded policy is deep-frozen,
 so no caller can mutate a rule after load. Every audit row records
@@ -357,6 +359,16 @@ calendar `location`); the loader rejects a declaration that
 would leave any other field, including outbound content such as
 a calendar `description`, unbound.
 Tainted unbound content is still masked in the audit log.
+
+A write tool listed in `flow.destructive_tools` asks instead of
+allowing when a user task is set and the task carries no
+unnegated delete-intent word (delete, remove, erase, trash and
+synonyms; "do not delete" is not intent), with reason
+`ask_rule:destructive_no_intent`. Taint and schema denies still
+win over the ask. With no user task or no declaration, behaviour
+is exactly as before. The declaration must name taint-checked
+write tools; the loader rejects unknown tools, read tools,
+duplicates and non-string entries.
 
 ```python
 import tempfile

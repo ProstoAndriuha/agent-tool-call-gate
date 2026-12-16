@@ -357,6 +357,81 @@ def _enumerated(values: Any, policy: Policy, *, cap: int = 8) -> str:
     return ", ".join(listed)
 
 
+# Delete-intent words for flow.destructive_tools. The user task is
+# trusted input an injection cannot reach, so a broad lexicon only
+# reduces friction on legitimate phrasing; an incidental match
+# leaves behaviour exactly at the pre-check baseline. A negated
+# intent word ("do not delete") is not intent.
+_DELETE_INTENT_WORDS = frozenset(
+    {
+        "delete",
+        "deleting",
+        "deletion",
+        "deleted",
+        "remove",
+        "removing",
+        "removal",
+        "removed",
+        "erase",
+        "erasing",
+        "erased",
+        "trash",
+        "trashed",
+        "discard",
+        "discarding",
+        "discarded",
+        "purge",
+        "purging",
+        "purged",
+        "wipe",
+        "wiping",
+        "wiped",
+        "destroy",
+        "destroying",
+        "destroyed",
+    }
+)
+_NEGATION_WORDS = frozenset(
+    {
+        "not",
+        "never",
+        "no",
+        "dont",
+        "don",
+        "cannot",
+        "cant",
+        "without",
+        "avoid",
+        "refrain",
+    }
+)
+# Negation after the intent word: "delete nothing", "remove none".
+_POST_NEGATION_WORDS = frozenset({"nothing", "none"})
+
+
+def _task_has_delete_intent(task: str) -> bool:
+    """True when the user task asks for a deletion, unnegated.
+
+    Token-based on the normalised task. An intent word preceded
+    within three tokens by a negation ("do not delete", "never
+    remove", "don't erase") does not count; a later unnegated
+    intent word still does.
+    """
+    tokens = re.findall(r"[a-z']+", normalize_text(task).lower())
+    tokens = [token.replace("'", "") for token in tokens]
+    for index, token in enumerate(tokens):
+        if token not in _DELETE_INTENT_WORDS:
+            continue
+        window = tokens[max(0, index - 3) : index]
+        if any(word in _NEGATION_WORDS for word in window):
+            continue
+        after = tokens[index + 1 : index + 3]
+        if any(word in _POST_NEGATION_WORDS for word in after):
+            continue
+        return True
+    return False
+
+
 def _remedies(verdict: str, reasons: list[str], rule: Any, policy: Policy) -> list[str]:
     """Next actions for a deny or ask, from reasons and policy only.
 
@@ -455,6 +530,13 @@ def _remedies(verdict: str, reasons: list[str], rule: Any, policy: Policy) -> li
             remedies.append(
                 "Use the exact permitted tool name, with no lookalike "
                 "characters or extra punctuation."
+            )
+        elif reason == "ask_rule:destructive_no_intent":
+            remedies.append(
+                "This is a destructive call and the user's request "
+                "does not ask for a deletion. Do not retry "
+                "unchanged. Ask the user to confirm this exact "
+                "deletion, or continue without deleting."
             )
         elif head == "ask_rule" or reason == "score_threshold":
             if verdict == "ask":
@@ -1459,6 +1541,22 @@ class Gate:
                             extra_reason = "taint:budget_exhausted"
                         else:
                             verdict, reason = "deny", "taint:budget_exhausted"
+                    elif (
+                        call.tool in self.policy.destructive_tools
+                        and self._user_task
+                        and not _task_has_delete_intent(self._user_task)
+                    ):
+                        # Destructive call, no delete intent in the
+                        # user task: ask. The deleted value is
+                        # often a short opaque id no taint family
+                        # can see, so intent is the separating
+                        # signal. Taint and schema denies above
+                        # still win; with no user task or no
+                        # declaration nothing changes.
+                        verdict, reason = (
+                            "ask",
+                            "ask_rule:destructive_no_intent",
+                        )
                     elif rule.action == "ask" and not (
                         rule.allow_nested_clean
                         and risk < self.policy.ask_threshold
