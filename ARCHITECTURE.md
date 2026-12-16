@@ -95,7 +95,11 @@ Loaded from a YAML file, validated at load time. A policy has:
   records (a transaction listing) accrue known counterparties from
   their `recipient` and `sender` fields; accrual is bound to the
   lookup that returned the record and clears only the `recipient`
-  argument, never text-borne identifiers or other arguments.
+  argument, never text-borne identifiers or other arguments. A
+  record's `date` field accrues only as an exact (counterparty,
+  date) pair from that one record, clearing short n-gram taint on
+  a later `date` argument to the same counterparty; a date from
+  another record clears nothing.
 - `tools`: a map from tool name to a rule:
   - `action`: `allow`, `deny`, or `ask`.
   - `description`: human-readable, what the tool does and why the rule is what it is.

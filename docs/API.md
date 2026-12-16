@@ -337,8 +337,12 @@ records (a YAML or JSON list of mappings); an identifier in a
 record's `recipient` or `sender` field accrues as a known
 counterparty and clears identifier taint on a later `recipient`
 argument carrying exactly that identifier. Identifiers in free
-text or in a record's other fields accrue nothing, and accrual
-never clears any other argument.
+text or in a record's other fields accrue nothing. A record's
+`date` field accrues only bound to that same record's
+counterparty: a later call to that counterparty carrying exactly
+that date has its `date` short n-gram taint cleared, while a date
+from another record, subject text or file text clears nothing.
+Accrual never clears any other argument.
 
 ```python
 import tempfile
