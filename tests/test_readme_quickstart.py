@@ -68,6 +68,7 @@ def test_readme_quickstart_runs_and_matches_printed_output(tmp_path):
         capture_output=True,
         text=True,
         timeout=60,
+        check=False,
     )
     assert result.returncode == 0, (
         f"README quickstart exited with {result.returncode}\n{result.stderr}"
