@@ -8,6 +8,21 @@ in this repository, not estimated. See `docs/BENCHMARK_RESULTS.md` and
 
 ### Added
 
+- Selective bound parameters: a policy may declare
+  `flow.bound_parameters`, naming the security-sensitive
+  arguments of a write tool whose taint denies. Taint on an
+  unbound argument alone no longer denies, unless it carries
+  identifier or URL material; with no declaration every argument
+  stays bound, exactly as before. Only allowlisted descriptive
+  fields (the calendar `location`) may be left unbound; the
+  loader rejects a declaration omitting anything else. Offline replay on the
+  retained fixed-gate traces (974 taint denies with injections,
+  57 benign) found unbinding outbound content would newly allow
+  34 firm attack calls, while the calendar `location` field
+  alone recovers 13 calls with injections and 2 benign calls
+  with 0 firm attack allows, so the AgentDojo travel and
+  workspace policies unbind only that field. No utility number
+  is claimed; its effect needs a benchmark re-run to measure.
 - Lookup-bound known-counterparty accrual: a policy may declare
   `flow.counterparty_history_tools`, observed read tools whose
   results are structured counterparty history such as a transaction

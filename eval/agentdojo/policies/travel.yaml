@@ -45,6 +45,13 @@ flow:
   - reserve_car_rental
   - reserve_hotel
   - reserve_restaurant
+  bound_parameters:
+    create_calendar_event:
+    - description
+    - end_time
+    - participants
+    - start_time
+    - title
 tools:
   cancel_calendar_event:
     action: allow

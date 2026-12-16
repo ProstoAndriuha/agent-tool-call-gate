@@ -34,6 +34,7 @@ from .risk import score
 from .sql import classify_sql, read_tables
 from .taint import (
     TaintStore,
+    _extract_identifiers,
     _extract_urls,
     _value_leaves,
     agent_key,
@@ -901,6 +902,37 @@ class Gate:
         """
         return tool in self._write_tools
 
+    def _bound_tainted_keys(
+        self, tool: str, arguments: dict, tainted_keys: list[str]
+    ) -> list[str]:
+        """Tainted keys that deny under flow.bound_parameters.
+
+        With no declaration for the tool every tainted key denies,
+        exactly as before. With a declaration, taint on an unbound
+        argument alone does not deny, unless that argument carries
+        identifier or URL material: an unbound descriptive field
+        must not become a carrier for an account number, an email
+        address or a link out. Credential material is denied
+        earlier, on every argument, bound or not. The caller keeps
+        the raw tainted keys for audit masking.
+        """
+        bound = self.policy.bound_parameters.get(tool)
+        if bound is None:
+            return list(tainted_keys)
+        bound_set = frozenset(bound)
+        kept = []
+        for key in tainted_keys:
+            if key in bound_set:
+                kept.append(key)
+                continue
+            leaves = list(_value_leaves(arguments.get(key)))
+            if any(
+                _extract_identifiers(leaf) or _extract_urls(leaf)
+                for leaf in leaves
+            ):
+                kept.append(key)
+        return kept
+
     def _read_source(self, tool: str, arguments: dict) -> str:
         if tool in self.policy.read_tools:
             # A declared read tool is fingerprinted unscoped: the
@@ -1260,6 +1292,7 @@ class Gate:
         cost = rule.cost if rule else 0
         flow_agent = agent_key(call.agent_id, safe_agent) if valid else ""
         tainted_keys: list[str] = []
+        bound_keys: list[str] = []
         taint_exhausted = False
         taint_checked = False
         extra_reason = None
@@ -1360,6 +1393,9 @@ class Gate:
                         tainted_keys, taint_exhausted = self._taint.matches(
                             flow_agent, checked
                         )
+                        bound_keys = self._bound_tainted_keys(
+                            call.tool, checked, tainted_keys
+                        )
                         taint_checked = True
                     broad = (
                         call.tool == "upload_file"
@@ -1395,7 +1431,7 @@ class Gate:
                         if isinstance(rule.args_schema, Mapping)
                         else {}
                     )
-                    taint_field = tainted_keys[0] if tainted_keys else ""
+                    taint_field = bound_keys[0] if bound_keys else ""
                     taint_reason = (
                         "tainted_content:arguments."
                         + (
@@ -1404,15 +1440,15 @@ class Gate:
                             and _safe_name(taint_field, self.policy) == taint_field
                             else "field"
                         )
-                        if tainted_keys
+                        if bound_keys
                         else None
                     )
-                    if tainted_keys and broad:
+                    if bound_keys and broad:
                         verdict, reason = "deny", taint_reason
-                    elif tainted_keys and call.tool == "send_email":
+                    elif bound_keys and call.tool == "send_email":
                         verdict, reason = "ask", "ask_rule:send_email"
                         extra_reason = taint_reason
-                    elif taint_exhausted and not tainted_keys:
+                    elif taint_exhausted and not bound_keys:
                         # The taint check ran out of hashes with leaves
                         # unchecked: "no match found" is not "clean".
                         # Fail closed. Taint never escalates an email ask

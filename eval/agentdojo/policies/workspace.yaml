@@ -41,6 +41,13 @@ flow:
   - delete_file
   - reschedule_calendar_event
   - share_file
+  bound_parameters:
+    create_calendar_event:
+    - description
+    - end_time
+    - participants
+    - start_time
+    - title
 tools:
   add_calendar_event_participants:
     action: allow
