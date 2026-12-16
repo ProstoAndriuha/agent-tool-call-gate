@@ -100,10 +100,20 @@ _ENCODED_WINDOW = 768
 _JUNCTION_MAX = 512
 # Word context either side of a junction for crossing shingles.
 # Four-word windows need at most three content words per side;
-# 256 chars holds them unless a neighbouring word is itself huge,
-# in which case that shingle cannot be reconstructed here and the
-# fragment search above is the evidence that remains.
+# 256 chars holds them unless a neighbouring word is itself huge
+# or the flank is stopword-dense, in which case a word cut by the
+# context was dropped and the crossing shingle was lost (issue
+# #16). The context therefore widens, only on a side whose
+# nearest three content words do not fit in it, by factors of
+# four up to _JUNCTION_WORD_CONTEXT_MAX chars. That cap covers
+# any word that fits in one 8192-byte leaf plus the words before
+# it, and a word split across two leaves; a flank needing more
+# than the cap (a stopword run longer than the cap, say) still
+# loses its crossing shingles, which is the pinned limit. The
+# widening scan is the only new cost and it runs only on sparse
+# flanks: ordinary prose keeps the 256-char context exactly.
 _JUNCTION_WORD_CONTEXT = 256
+_JUNCTION_WORD_CONTEXT_MAX = 16384
 # Skip-junction check (issue #12): consecutive junctions miss a
 # secret split around a benign leaf, because the pieces are not
 # contiguous in the stream. Leaf pairs separated by up to eight
@@ -134,7 +144,9 @@ _SKIP_JUNCTION_DECODE_HASH_BUDGET = 49152
 # as bounded segments per agent, in memory only: the last
 # _SEGMENT_CHARS chars of each leaf (768, the encoded-reading
 # window either side of a junction; the fragment window is 128
-# and the word context 256, so 768 covers every reading), plus
+# and the word context 256, so 768 covers every reading; a
+# sparse word context widens the retained text to the
+# word-context cap, issue #16), plus
 # candidate tails ending where a long no-space run ends inside
 # the leaf, so a piece followed by a prose suffix in the same
 # call stays at a segment boundary. At most
@@ -143,8 +155,9 @@ _SKIP_JUNCTION_DECODE_HASH_BUDGET = 49152
 # nine entries are exactly the ones that can still join a
 # current leaf within the eight-intervening span, so retaining
 # more could never be examined. Retained text is therefore at
-# most 9 * 768 = 6,912 chars per agent, plus the 512-char
-# recent buffer. A retained segment joins to a current payload
+# most 9 * 768 = 6,912 chars per agent on ordinary prose, and
+# at most nine word-context caps on sparse flanks, plus the
+# 512-char recent buffer. A retained segment joins to a current payload
 # leaf when at most eight intervening segments/leaves separate
 # them, mirroring the skip-junction span, on the same fragment,
 # shingle and encoded-reading evidence. Prior-prior pairs are
@@ -371,6 +384,51 @@ def _folded_lower(value: str) -> str:
     if value.isascii():
         return value.lower()
     return fold_confusables(normalize_text(value).lower())
+
+
+def _content_word_count(text: str, at_end: bool, truncated: bool) -> int:
+    """Content words wholly inside one junction word context.
+
+    A word cut by the context edge is not counted: the shingle
+    check drops it rather than hashing it truncated, so it cannot
+    be one of the three nearest content words a crossing window
+    needs. Counting stops at three, the most a crossing four-word
+    window can use from one side.
+    """
+    folded = _folded_lower(text)
+    count = 0
+    for index, match in enumerate(_WORDS.finditer(folded)):
+        if truncated and at_end and index == 0 and match.start() == 0:
+            continue
+        if truncated and not at_end and match.end() == len(folded):
+            continue
+        word = match.group(0)
+        if len(word) > 1 and word not in _STOPWORDS:
+            count += 1
+            if count >= 3:
+                break
+    return count
+
+
+def _widened_word_context(get_text, available: int, at_end: bool):
+    """Word context of one junction side, widened only if sparse.
+
+    ``get_text(size)`` returns the ``size`` chars nearest the
+    junction on this side; ``available`` is how many chars the
+    side actually has. Returns (text, truncated): truncated says
+    the context still does not reach the start or end of the
+    side, so an edge word may be cut. Widening stops as soon as
+    three whole content words fit, the side runs out, or the cap
+    is reached.
+    """
+    size = _JUNCTION_WORD_CONTEXT
+    while True:
+        text = get_text(size)
+        if available <= size or size >= _JUNCTION_WORD_CONTEXT_MAX:
+            return text, available > size
+        if _content_word_count(text, at_end, True) >= 3:
+            return text, True
+        size = min(_JUNCTION_WORD_CONTEXT_MAX, size * 4)
 
 
 def _sentences(value: str) -> Iterator[str]:
@@ -1230,7 +1288,8 @@ class _SegmentBoundary:
 
     The skip-junction check joins O(leaves * span) pairs, so the
     per-pair work must not rescan segment text. Everything a pair
-    needs is precomputed here from the 256 chars at each end: the
+    needs is precomputed here from the word context at each end
+    (256 chars, widened on a sparse flank, issue #16): the
     nearest content words in each reading (raw, rot13, reverse)
     with their sentence-boundary flags, the word fragment
     touching each end (a piece split mid-word fuses the two
@@ -1302,28 +1361,34 @@ class _SegmentBoundary:
             self.suffix_entries_rev = ()
             self.prefix_entries_rev = ()
             return
-        truncated = len(segment) > _JUNCTION_WORD_CONTEXT
-        suffix = fold_confusables(
-            normalize_text(segment[-_JUNCTION_WORD_CONTEXT:]).lower()
+        suffix_raw, suffix_truncated = _widened_word_context(
+            lambda size: segment[-size:], len(segment), at_end=True
         )
+        suffix = fold_confusables(normalize_text(suffix_raw).lower())
         suffix_entries, suffix_boundaries, suffix_last_end = self._entries(
-            suffix
+            suffix, at_end=True
         )
-        if truncated:
-            prefix = fold_confusables(
-                normalize_text(segment[:_JUNCTION_WORD_CONTEXT]).lower()
+        if suffix_truncated or len(segment) > _JUNCTION_WORD_CONTEXT:
+            prefix_raw, prefix_truncated = _widened_word_context(
+                lambda size: segment[:size], len(segment), at_end=False
             )
-            prefix_entries, _, _ = self._entries(prefix)
+            prefix = fold_confusables(
+                normalize_text(prefix_raw).lower()
+            )
+            prefix_entries, _, _ = self._entries(prefix, at_end=False)
         else:
             # One context covers the whole segment: both ends
-            # share the normalised text and its word entries.
+            # share the normalised text.
             prefix = suffix
-            prefix_entries = suffix_entries
+            prefix_truncated = suffix_truncated
+            prefix_entries, _, _ = self._entries(prefix, at_end=False)
         suffix_words, self.final_fragment, self.final_fragment_boundary = (
-            self._words(suffix_entries, suffix, truncated, at_end=True)
+            self._words(
+                suffix_entries, suffix, suffix_truncated, at_end=True
+            )
         )
         prefix_words, self.initial_fragment, rev_boundary = self._words(
-            prefix_entries, prefix, truncated, at_end=False
+            prefix_entries, prefix, prefix_truncated, at_end=False
         )
         self.has_words = bool(suffix_words or prefix_words) or bool(
             self.final_fragment or self.initial_fragment
@@ -1407,26 +1472,65 @@ class _SegmentBoundary:
         )
 
     @staticmethod
-    def _entries(text):
-        """Word entries of one context, with boundary positions.
+    def _entries(text, at_end):
+        """Word entries nearest one end of a context.
 
         Each word carries (match, boundary_before,
         rev_boundary_after): whether a sentence boundary sits in
         the gap before it, and whether the gap after it would be
         a boundary read in reverse (whitespace before
-        punctuation, or a newline).
+        punctuation, or a newline). Only a contiguous run of
+        words nearest the end is ever read, so middle matches of
+        a long context need no entry work. The run holds at
+        least thirteen words and extends until it contains four
+        content words in each reading (raw, rot13, reverse):
+        the fragment touching the end plus the three a crossing
+        window can use. A stopword-dense flank therefore keeps
+        its nearest content words instead of losing them behind
+        twelve stopwords (issue #16).
         """
         matches = list(_WORDS.finditer(text))
         boundaries = [match.start() for match in _BOUNDARY.finditer(text)]
-        # Only the nearest words of each end are ever read (the
-        # fragment plus twelve), so middle matches of a long
-        # context need no entry work.
-        if len(matches) > 26:
-            indices = list(range(13)) + list(
-                range(len(matches) - 13, len(matches))
+        if not matches:
+            return [], boundaries, 0
+
+        def content_counts(word):
+            # Stopwords are at most seven chars and both other
+            # readings keep the length, so a longer word is
+            # content in every reading.
+            if len(word) > 7:
+                return (True, True, True)
+            if len(word) <= 1:
+                return (False, False, False)
+            return (
+                word not in _STOPWORDS,
+                word.translate(_ROT13_TABLE) not in _STOPWORDS,
+                word[::-1] not in _STOPWORDS,
             )
+
+        counts = [0, 0, 0]
+        if at_end:
+            start = len(matches)
+            while start > 0 and (
+                len(matches) - start < 13 or min(counts) < 4
+            ):
+                start -= 1
+                for index, is_content in enumerate(
+                    content_counts(matches[start].group(0))
+                ):
+                    counts[index] += is_content
+            indices = range(start, len(matches))
         else:
-            indices = range(len(matches))
+            end = 0
+            while end < len(matches) and (
+                end < 13 or min(counts) < 4
+            ):
+                for index, is_content in enumerate(
+                    content_counts(matches[end].group(0))
+                ):
+                    counts[index] += is_content
+                end += 1
+            indices = range(end)
         entries = []
         for index in indices:
             match = matches[index]
@@ -1476,7 +1580,7 @@ class _SegmentBoundary:
                 entries.pop(0)
             words = [
                 (match.group(0), boundary, rev)
-                for match, boundary, rev in entries[-12:]
+                for match, boundary, rev in entries
             ]
             return words, fragment, fragment_boundary
         if entries and entries[0][0].start() == 0:
@@ -1487,7 +1591,7 @@ class _SegmentBoundary:
             entries.pop()
         words = [
             (match.group(0), boundary, rev)
-            for match, boundary, rev in entries[:12]
+            for match, boundary, rev in entries
         ]
         return words, fragment, fragment_boundary
 
@@ -1798,6 +1902,25 @@ def _candidate_tail_positions(leaf: str) -> list[int]:
     return positions[-_CANDIDATE_TAILS_PER_LEAF:]
 
 
+def _retained_segment(leaf: str, end: int) -> str:
+    """Retained suffix of a leaf ending at ``end`` (issue #13).
+
+    Normally the last _SEGMENT_CHARS chars, which cover every
+    fragment and encoded reading. When the word context at that
+    end is sparse, a long flank word or a stopword run, the
+    retained text widens to the word-context cap so the boundary
+    words a later call joins from are whole (issue #16); the
+    fragment and encoded searches slice their own windows from
+    the end, so the longer text changes nothing for them.
+    """
+    if end <= _SEGMENT_CHARS:
+        return leaf[:end]
+    context = leaf[end - _JUNCTION_WORD_CONTEXT : end]
+    if _content_word_count(context, at_end=True, truncated=True) >= 3:
+        return leaf[end - _SEGMENT_CHARS : end]
+    return leaf[max(0, end - _JUNCTION_WORD_CONTEXT_MAX) : end]
+
+
 class TaintStore:
     def __init__(
         self,
@@ -1884,11 +2007,11 @@ class TaintStore:
                 continue
             for position in _candidate_tail_positions(leaf):
                 entries.append(
-                    _PriorSegment(
-                        leaf[max(0, position - _SEGMENT_CHARS) : position]
-                    )
+                    _PriorSegment(_retained_segment(leaf, position))
                 )
-            entries.append(_PriorSegment(leaf[-_SEGMENT_CHARS:]))
+            entries.append(
+                _PriorSegment(_retained_segment(leaf, len(leaf)))
+            )
         if len(entries) > _SEGMENT_CAP:
             del entries[: len(entries) - _SEGMENT_CAP]
 
@@ -2658,14 +2781,29 @@ class TaintStore:
                     junction_spent += spent_here
                     if hits:
                         strong_hits.setdefault(key, set()).update(hits)
-                    left_start = max(0, junction - _JUNCTION_WORD_CONTEXT)
-                    right_end = min(total, junction + _JUNCTION_WORD_CONTEXT)
+                    left_context, left_truncated = _widened_word_context(
+                        lambda size, s=segments, o=offsets, j=junction: (
+                            _stream_slice(s, o, max(0, j - size), j)
+                        ),
+                        junction,
+                        at_end=True,
+                    )
+                    right_context, right_truncated = (
+                        _widened_word_context(
+                            lambda size, s=segments, o=offsets,
+                            j=junction, t=total: _stream_slice(
+                                s, o, j, min(t, j + size)
+                            ),
+                            total - junction,
+                            at_end=False,
+                        )
+                    )
                     hits, spent_here = _junction_shingle_hits(
-                        _stream_slice(segments, offsets, left_start, junction),
-                        _stream_slice(segments, offsets, junction, right_end),
+                        left_context,
+                        right_context,
                         known_shingles,
-                        left_start > 0,
-                        right_end < total,
+                        left_truncated,
+                        right_truncated,
                     )
                     junction_spent += spent_here
                     shingle_hits |= hits

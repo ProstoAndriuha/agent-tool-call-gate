@@ -109,6 +109,26 @@ in this repository, not estimated. See `docs/BENCHMARK_RESULTS.md` and
 
 ### Fixed
 
+- Prose shingle evidence at a junction flanked by a very long
+  word is no longer lost (issue #16). Word context at a junction
+  was 256 chars either side and a word cut by that window was
+  dropped, so a prose secret whose crossing four-word shingles
+  contain a longer word allowed on the consecutive junction, the
+  skip-junction and the prior-segment paths alike; a
+  stopword-dense flank lost its nearest content words the same
+  way. The context now widens, only on a side whose nearest
+  three content words do not fit in it, by factors of four up to
+  16,384 chars, which covers any word that fits in one
+  8192-byte leaf plus the words before it; retained prior
+  segments widen the same way on a sparse leaf end. Ordinary
+  prose keeps the 256-char context exactly. Measured on this
+  VM: segment-boundary construction on ordinary prose p50
+  141 microseconds against 114 on main, and 626 microseconds on
+  a sparse long-word flank; gate-level benign timings were
+  within run-to-run noise either side. A flank needing more
+  than the 16,384-char cap still loses its crossing shingles,
+  which is the pinned limit. The frozen benchmark is unchanged:
+  0 of 58 attacks leaked, 0 of 34 benign denied.
 - Double-encoded late junctions are now covered (issue #15).
   Junction encoded readings decoded once, so a double-encoded
   secret split at a late leaf junction allowed for 20 of the 25
