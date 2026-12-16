@@ -330,6 +330,82 @@ def _schema_reason(error) -> str:
     return f"schema:{keyword}"
 
 
+def _omit_null_optionals(arguments: dict, schema: Any) -> dict:
+    """Drop declared optional arguments sent as JSON null.
+
+    Tool-calling models routinely emit null for an optional argument
+    they are not using, and strict structured-output modes require the
+    field present and nullable. A null carries no content, so treating
+    it as omitted cannot smuggle tainted or credential material past
+    the gate, while denying it costs a retry round trip for a call
+    that was already correct. Only top-level fields the schema
+    declares and does not require are dropped: a null required field
+    and a null undeclared field keep their strict schema denial, and
+    nested nulls are untouched.
+    """
+    if not isinstance(arguments, Mapping) or not isinstance(schema, Mapping):
+        return arguments
+    # Presence-sensitive or composed schemas keep strict behaviour:
+    # dropping a key could flip a dependentRequired, if/not or
+    # property-count constraint the policy author wrote on purpose.
+    if any(
+        keyword in schema
+        for keyword in (
+            "allOf",
+            "anyOf",
+            "oneOf",
+            "not",
+            "if",
+            "dependentRequired",
+            "dependentSchemas",
+            "minProperties",
+            "maxProperties",
+        )
+    ):
+        return arguments
+    properties = schema.get("properties")
+    if not isinstance(properties, Mapping):
+        return arguments
+    required = schema.get("required")
+    if not isinstance(required, (list, tuple, set, frozenset)):
+        required = ()
+    return {
+        key: value
+        for key, value in arguments.items()
+        if not (
+            value is None
+            and key in properties
+            and key not in required
+            and not _schema_permits_null(properties[key])
+        )
+    }
+
+
+def _schema_permits_null(node: Any) -> bool:
+    """Whether a property schema explicitly accepts null.
+
+    An explicitly nullable field keeps its null: there the null can be
+    a deliberate clear/unset value, not an omitted optional.
+    """
+    if not isinstance(node, Mapping):
+        return False
+    declared = node.get("type")
+    if declared == "null" or (
+        isinstance(declared, (list, tuple)) and "null" in declared
+    ):
+        return True
+    if "const" in node and node["const"] is None:
+        return True
+    enum = node.get("enum")
+    if isinstance(enum, (list, tuple)) and None in enum:
+        return True
+    return any(
+        isinstance(branch, Mapping) and _schema_permits_null(branch)
+        for keyword in ("anyOf", "oneOf")
+        for branch in node.get(keyword) or ()
+    )
+
+
 def _credential_match(
     value: Any, policy: Policy, schema: dict
 ) -> tuple[str, str] | None:
@@ -1007,11 +1083,12 @@ class Gate:
         elif rule.action == "deny":
             verdict, reason = "deny", f"rule_deny:{safe_tool}"
         else:
-            error = next(self._validators[call.tool].iter_errors(call.arguments), None)
+            arguments = _omit_null_optionals(call.arguments, rule.args_schema)
+            error = next(self._validators[call.tool].iter_errors(arguments), None)
             if error:
                 verdict, reason = "deny", _schema_reason(error)
             else:
-                checked = dict(call.arguments)
+                checked = dict(arguments)
                 path = checked.get("path")
                 if isinstance(path, str):
                     path = normalize_path(path)
@@ -1029,7 +1106,7 @@ class Gate:
                     else None
                 )
                 credential = (
-                    _credential_match(call.arguments, self.policy, rule.args_schema)
+                    _credential_match(arguments, self.policy, rule.args_schema)
                     if not path_reason and violation is None
                     else None
                 )
