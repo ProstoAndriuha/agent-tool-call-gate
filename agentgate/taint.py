@@ -2021,7 +2021,9 @@ class TaintStore:
         # Fix-4 short n-gram hits per key, and keys tainted by any
         # other weak mechanism (fix 3 identifiers, fix 5 single
         # shingle). The time-fields provenance allow at the end may
-        # clear a key only when its taint is fix-4 alone.
+        # clear a key only when its taint is fix-4 alone, and the
+        # body relay allow only when its taint is fix-4 plus strong
+        # evidence, every digest of both kinds user-named.
         fix4_hits: dict[str, set[str]] = {}
         # Identifier hits inside a time-shaped time-field leaf: date
         # fragments the extractor reads as opaque tokens. They do
@@ -2033,6 +2035,13 @@ class TaintStore:
         # identifier evidence alone and every hit accrued.
         id_hits: dict[str, set[str]] = {}
         weak_other: set[str] = set()
+        # True when the shared budget hit exactly zero before a
+        # body leaf's weak check could run: that leaf was never
+        # checked, so the collection is incomplete, the body is
+        # tainted fail-closed, and the relay allow must not clear
+        # it. The budget never went negative, so the call is not
+        # exhausted and every other key keeps its existing verdict.
+        body_weak_incomplete = False
         remaining = 500
         exhausted = False
 
@@ -2669,10 +2678,17 @@ class TaintStore:
                 # pre-existing taint.
                 if key in found:
                     continue
+                # Time fields and body collect weak evidence
+                # completely: a fix-4 hit does not stop the loop,
+                # so every later leaf still gets its fix-4 and
+                # identifier checks and the provenance allows at
+                # the end see every matched digest. Every other
+                # key stops at its first weak hit, as before.
+                complete = key in _TIME_FIELDS or key == "body"
                 for leaf in leaf_list:
                     if key in weak_other:
                         break
-                    if key in found and key not in _TIME_FIELDS:
+                    if key in found and not complete:
                         break
                     words = [
                         word
@@ -2683,6 +2699,15 @@ class TaintStore:
                         len(word) >= 4 and word in self._task_tokens
                         for word in words
                     )
+                    if (
+                        key == "body"
+                        and remaining <= 0
+                        and known_short
+                        and len(words) < 8
+                        and not leaf_has_task_token
+                        and _short_shingles(leaf)
+                    ):
+                        body_weak_incomplete = True
                     if known_short and len(words) < 8 and remaining > 0:
                         grams = _short_shingles(leaf)
                         remaining -= len(grams)
@@ -2696,13 +2721,14 @@ class TaintStore:
                         matched_grams = gram_digests & known_short
                         if matched_grams and not leaf_has_task_token:
                             # Collect every matched digest for time
-                            # fields: the provenance allow needs all
-                            # of them user-named, not just the first.
+                            # fields and body: the provenance allows
+                            # need all of them user-named, not just
+                            # the first.
                             fix4_hits.setdefault(key, set()).update(
                                 matched_grams
                             )
                             found.add(key)
-                            if key not in _TIME_FIELDS:
+                            if not complete:
                                 break
                     # An ISO datetime leaf yields date fragments the
                     # identifier extractor reads as opaque tokens.
@@ -2712,6 +2738,13 @@ class TaintStore:
                     # for the provenance allow instead of tainting
                     # outright. A time field carrying extra text is
                     # not time-shaped and is checked as usual.
+                    if (
+                        key == "body"
+                        and remaining <= 0
+                        and known_identifiers
+                        and _extract_identifiers(leaf)
+                    ):
+                        body_weak_incomplete = True
                     if known_identifiers and remaining > 0:
                         time_shaped = (
                             key in _TIME_FIELDS and _is_time_value(leaf)
@@ -2740,7 +2773,7 @@ class TaintStore:
                                     break
                         if exhausted or key in weak_other:
                             break
-                        if key in found and key not in _TIME_FIELDS:
+                        if key in found and not complete:
                             break
                 if exhausted:
                     break
@@ -2830,6 +2863,41 @@ class TaintStore:
                 ):
                     continue
                 found.discard(key)
+        # Body relay weak-evidence allow: a body whose taint rests
+        # on fix-4 short evidence plus strong evidence, with every
+        # matched digest of both kinds observed in a user-named
+        # source, is a relay of the message the user asked about,
+        # not an exfiltration. Weak evidence alone keeps the deny,
+        # as does any identifier or other weak mechanism on the
+        # key, any unnamed digest, budget exhaustion, or a weak
+        # collection left incomplete by an exactly-zero budget.
+        # The scope is the body key only: subject and content are
+        # unchanged, because offline replay showed the
+        # subject-inclusive variant newly allows firm attack calls.
+        if body_weak_incomplete:
+            found.add("body")
+        if (
+            not exhausted
+            and not body_weak_incomplete
+            and "body" in found
+            and "body" not in weak_other
+            and not id_hits.get("body")
+        ):
+            matched = fix4_hits.get("body", set())
+            strong = strong_hits.get("body", set())
+            if (
+                matched
+                and strong
+                and all(
+                    self._hash_user_named(agent_id, digest)
+                    for digest in matched
+                )
+                and all(
+                    self._hash_user_named(agent_id, digest)
+                    for digest in strong
+                )
+            ):
+                found.discard("body")
         # Known-counterparty accrual: the recipient argument is
         # cleared only when its taint is identifier evidence alone,
         # every identifier hit accrued from a structured recipient

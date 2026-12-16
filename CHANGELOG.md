@@ -8,6 +8,21 @@ in this repository, not estimated. See `docs/BENCHMARK_RESULTS.md` and
 
 ### Added
 
+- Body relay weak-evidence allow: a `body` argument whose taint
+  rests on short n-gram evidence plus strong fragment or shingle
+  evidence is allowed when every matched digest of both kinds was
+  observed in a source the user named. Weak evidence alone, any
+  identifier or other weak mechanism on the key, any unnamed
+  digest, budget exhaustion, or an incomplete weak collection
+  keeps the deny, and `subject` and
+  `content` are unchanged. Offline replay on the retained
+  fixed-gate traces (1,241 denied or asked calls replayed)
+  recovered 1 benign Slack `body` call with 0 firm attack calls
+  newly allowed, 0 ambiguous and 0 unknown; the
+  subject-inclusive variant would newly allow 3 firm attacks and
+  the identifier-inclusive variant 1, so both were rejected. No
+  utility or attack-success number is claimed for this mechanism;
+  its effect needs a benchmark re-run to measure.
 - Selective bound parameters: a policy may declare
   `flow.bound_parameters`, naming the security-sensitive
   arguments of a write tool whose taint denies. Taint on an
