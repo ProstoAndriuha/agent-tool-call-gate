@@ -212,6 +212,25 @@ a different layer. The two can be combined.
 The core package depends only on PyYAML and jsonschema. Frameworks are
 optional and are never imported by the core.
 
+## Tech stack
+
+A small deterministic core, with frameworks kept at the edges. The gate
+itself needs no model, no API key and no network. Optional pieces are
+installed separately; `pip install agent-tool-call-gate` pulls in only
+the core.
+
+| Layer | Technology | Used for |
+| --- | --- | --- |
+| Core | Python 3.12+ | The `agentgate` library, standard library first |
+| Policy | YAML with PyYAML, JSON Schema with jsonschema | Policy as code, argument validation |
+| Audit | SQLite | Hash-chained decision log |
+| Agent integrations, optional | LangGraph, LangChain (langchain-core) | Gated tool node, blocking callback handler |
+| Tool protocol, optional | MCP with FastMCP | The gate as an MCP server, stdio or HTTP |
+| Observability, optional | OpenTelemetry | Spans for gate decisions |
+| Demo only | FastAPI, Uvicorn | Local HTTP demo, not a core dependency |
+| Quality | pytest, Ruff, GitHub Actions | Tests, lint, seeded fuzzer and CI on every pull request |
+| Packaging | PyPI, Docker | `pip install agent-tool-call-gate`, container for the MCP server |
+
 ## Features
 
 - **Policy as code**: per-tool allow, deny or ask, argument schemas,
