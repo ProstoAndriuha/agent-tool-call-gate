@@ -76,8 +76,24 @@ _JUNCTION_HASH_BUDGET = 4096
 # base64/hex runs crossing the junction) get their own bounded
 # budget. They run at every junction: the existing joined decode
 # extension decodes the whole head, which filler breaks even when
-# the junction sits inside the head cap.
-_JUNCTION_DECODE_HASH_BUDGET = 4096
+# the junction sits inside the head cap. Each first reading is
+# decoded a second time (issue #15), which measured about four
+# times the hash spend of one decode on benign encoded windows
+# (hex 939 to 4,198 hashes, base64 674 to 3,234, per junction), so
+# the decode budgets are six times their single-decode values:
+# the benign multi-field shapes that allowed before still allow
+# (four distinct hex fields, six distinct base64 fields, measured
+# on the same shapes either side of the change), and past the
+# budget the call still fails closed.
+_JUNCTION_DECODE_HASH_BUDGET = 24576
+# Encoded-reading window either side of a junction. A 128-char
+# fragment piece percent-escaped character by character over a
+# hex encoding (or hex over percent) is 768 chars, the longest
+# double encoding of one piece, so the window holds a whole piece
+# however uneven the split falls (issue #15); the single-decode
+# window of 384 truncated such a piece and the fragment search
+# never saw it intact.
+_ENCODED_WINDOW = 768
 # Hard cap on junctions examined per call, so a payload of many
 # empty leaves cannot turn the per-junction window work into a
 # denial-of-service surface. Past it the call fails closed.
@@ -109,16 +125,16 @@ _JUNCTION_WORD_CONTEXT = 256
 _SKIP_JUNCTION_MAX_INTERVENING = 8
 _SKIP_JUNCTION_MAX_PAIRS = 4096
 _SKIP_JUNCTION_HASH_BUDGET = 16384
-_SKIP_JUNCTION_DECODE_HASH_BUDGET = 8192
+_SKIP_JUNCTION_DECODE_HASH_BUDGET = 49152
 # Prior-segment check (issue #13): the 512-char recent buffer
 # lost leaf boundaries, so a first piece could be evicted from
 # the 128-char junction tail by a suffix in the same call or by
 # later benign writes, and the completing piece then allowed.
 # Allowed outbound payload leaves are therefore also retained
 # as bounded segments per agent, in memory only: the last
-# _SEGMENT_CHARS chars of each leaf (384, the encoded-reading
+# _SEGMENT_CHARS chars of each leaf (768, the encoded-reading
 # window either side of a junction; the fragment window is 128
-# and the word context 256, so 384 covers every reading), plus
+# and the word context 256, so 768 covers every reading), plus
 # candidate tails ending where a long no-space run ends inside
 # the leaf, so a piece followed by a prose suffix in the same
 # call stays at a segment boundary. At most
@@ -127,7 +143,7 @@ _SKIP_JUNCTION_DECODE_HASH_BUDGET = 8192
 # nine entries are exactly the ones that can still join a
 # current leaf within the eight-intervening span, so retaining
 # more could never be examined. Retained text is therefore at
-# most 9 * 384 = 3,456 chars per agent, plus the 512-char
+# most 9 * 768 = 6,912 chars per agent, plus the 512-char
 # recent buffer. A retained segment joins to a current payload
 # leaf when at most eight intervening segments/leaves separate
 # them, mirroring the skip-junction span, on the same fragment,
@@ -144,10 +160,10 @@ _SKIP_JUNCTION_DECODE_HASH_BUDGET = 8192
 # candidate-tail bound, and a prose piece followed by a long
 # benign prose suffix.
 _SEGMENT_CAP = 9
-_SEGMENT_CHARS = 384
+_SEGMENT_CHARS = 768
 _CANDIDATE_TAILS_PER_LEAF = 8
 _PRIOR_HASH_BUDGET = 16384
-_PRIOR_DECODE_HASH_BUDGET = 8192
+_PRIOR_DECODE_HASH_BUDGET = 49152
 # The decode extension on the joined check (K1) is opportunistic: its
 # own hash budget, and the headroom it needs after the raw joined
 # check so it cannot starve a later key's raw check. A reversed split
@@ -341,10 +357,24 @@ _STOPWORDS = frozenset(
 )
 
 
+def _folded_lower(value: str) -> str:
+    """Lowercased, confusable-folded text for fingerprinting.
+
+    Fold confusables so a homoglyphed copy fingerprints the same as
+    the observed text. On plain ASCII both the fold and the
+    normalisation are the identity, so the fast path returns the
+    same string the slow path would; pinned digests are unaffected.
+    Junction encoded readings (issue #15) fold every decoded
+    window, so the ASCII path avoids a translate-table pass over
+    each one.
+    """
+    if value.isascii():
+        return value.lower()
+    return fold_confusables(normalize_text(value).lower())
+
+
 def _sentences(value: str) -> Iterator[str]:
-    # Fold confusables so a homoglyphed copy fingerprints the same as the
-    # observed text; a no-op on plain ASCII, so pinned digests are unaffected.
-    for line in fold_confusables(normalize_text(value).lower()).splitlines():
+    for line in _folded_lower(value).splitlines():
         yield from _SENTENCE.split(" ".join(line.split()))
 
 
@@ -786,9 +816,7 @@ def _junction_fragment_hits(
     """
     if not lengths or not known:
         return set(), 0
-    normalised = " ".join(
-        fold_confusables(normalize_text(window).lower()).split()
-    )
+    normalised = " ".join(_folded_lower(window).split())
     # Prefilter: a no-space piece can only hide inside a no-space
     # run at least as long as the shortest searched length. Ordinary
     # prose windows have no such run, so they cost no hashes at all;
@@ -801,11 +829,7 @@ def _junction_fragment_hits(
         offset = None
     else:
         offset = len(
-            " ".join(
-                fold_confusables(
-                    normalize_text(window[:junction_offset]).lower()
-                ).split()
-            )
+            " ".join(_folded_lower(window[:junction_offset]).split())
         )
     # Candidate starts per length. The pieces searched for are
     # no-space pieces (lengths are recorded only for those, and the
@@ -885,8 +909,8 @@ def _junction_shingle_hits(
         if _content_count(short_left) >= 3 and _content_count(short_right) >= 3:
             left, right = short_left, short_right
             left_truncated = right_truncated = True
-    left_norm = fold_confusables(normalize_text(left).lower())
-    right_norm = fold_confusables(normalize_text(right).lower())
+    left_norm = _folded_lower(left)
+    right_norm = _folded_lower(right)
     text = left_norm + right_norm
     junction = len(left_norm)
     # Keep only the nearest content words: a crossing four-word
@@ -939,74 +963,142 @@ def _junction_shingle_hits(
 
 
 def _junction_decoded_windows(
-    window: str, junction_offset: int
-) -> list[tuple[str, int | None]]:
+    window: str,
+    junction_offset: int | None,
+    exclude: frozenset[str] = frozenset(),
+) -> list[tuple[str, int | None, str]]:
     """Decoded readings of a junction window with junction offsets.
 
     Percent, rot13, and reverse transform the whole window. Base64
     and hex only transform a run that crosses the junction, tried
     at each group alignment because the window starts mid-stream;
     alignments that do not decode to printable text are dropped by
-    decode_span, exactly as in the leaf decode phase.
+    decode_span, exactly as in the leaf decode phase. With no
+    trustworthy offset (a base64/hex first reading, issue #15),
+    base64 and hex runs anywhere in the text are tried instead,
+    because the inner encoded piece sits somewhere inside the
+    decoded reading and its exact position is not known. Each
+    reading carries its decoder name so the caller can compose a
+    second decode without repeating an identity pair.
     """
-    readings: list[tuple[str, int | None]] = []
-    # Percent, rot13, and reverse do not expand the text, so the
-    # central 128 chars either side are enough for a full piece;
-    # only base64/hex need the wider window the caller passed.
-    central_start = max(0, junction_offset - _JUNCTION_WINDOW)
-    central = window[central_start : junction_offset + _JUNCTION_WINDOW]
-    central_offset = junction_offset - central_start
-    if "%" in central:
-        decoded = percent_decode(central)
-        if decoded != central:
-            readings.append(
-                (decoded, len(percent_decode(central[:central_offset])))
+    readings: list[tuple[str, int | None, str]] = []
+    # Percent, rot13, and reverse do not expand the text. The whole
+    # window is transformed, not just the central 128 chars either
+    # side: a second decode (issue #15) needs the inner encoded
+    # piece, which is longer than the secret piece it carries, and
+    # the fragment search on these readings is crossing-bounded, so
+    # the wider transform does not widen the hash search.
+    if "percent" not in exclude and "%" in window:
+        decoded = percent_decode(window)
+        if decoded != window:
+            offset = (
+                None
+                if junction_offset is None
+                else len(percent_decode(window[:junction_offset]))
             )
-    readings.append((codecs.decode(central, "rot_13"), central_offset))
-    readings.append((central[::-1], len(central) - central_offset))
-    for match in re.finditer(r"[A-Za-z0-9+/=_-]{16,}", window):
-        if not (match.start() < junction_offset < match.end()):
-            continue
-        run = match.group(0).translate(str.maketrans("-_", "+/"))
-        for drop in range(4):
-            candidate = run[drop:]
-            candidate = candidate[: len(candidate) - (len(candidate) % 4)]
-            decoded = decode_span(candidate, ("base64",))
-            if decoded is None:
-                # Filler merged into the run decodes to non-printable
-                # bytes and decode_span rejects the whole reading;
-                # the secret portion is still intact at the right
-                # alignment, so decode tolerantly and let the exact
-                # hash search decide.
-                try:
-                    decoded = base64.b64decode(
-                        candidate, validate=False
-                    ).decode("utf-8", errors="ignore")
-                except (binascii.Error, ValueError):
-                    decoded = None
-            if decoded:
-                # Tolerant decoding drops invalid bytes, so the
-                # junction offset in the decoded text is not
-                # trustworthy; search the whole reading.
-                readings.append((decoded, None))
-    for match in re.finditer(r"[0-9a-fA-F]{16,}", window):
-        if not (match.start() < junction_offset < match.end()):
-            continue
-        run = match.group(0)
-        for drop in range(2):
-            candidate = run[drop:]
-            candidate = candidate[: len(candidate) - (len(candidate) % 2)]
-            decoded = decode_span(candidate, ("hex",))
-            if decoded is None:
-                try:
-                    decoded = bytes.fromhex(candidate).decode(
-                        "utf-8", errors="ignore"
-                    )
-                except ValueError:
-                    decoded = None
-            if decoded:
-                readings.append((decoded, None))
+            readings.append((decoded, offset, "percent"))
+    if "rot13" not in exclude:
+        readings.append(
+            (codecs.decode(window, "rot_13"), junction_offset, "rot13")
+        )
+    if "reverse" not in exclude:
+        offset = (
+            None
+            if junction_offset is None
+            else len(window) - junction_offset
+        )
+        readings.append((window[::-1], offset, "reverse"))
+    if "base64" not in exclude:
+        for match in re.finditer(r"[A-Za-z0-9+/=_-]{16,}", window):
+            if junction_offset is not None and not (
+                match.start() < junction_offset < match.end()
+            ):
+                continue
+            run = match.group(0).translate(str.maketrans("-_", "+/"))
+            for drop in range(4):
+                candidate = run[drop:]
+                candidate = candidate[: len(candidate) - (len(candidate) % 4)]
+                decoded = decode_span(candidate, ("base64",))
+                if decoded is None:
+                    # Filler merged into the run decodes to
+                    # non-printable bytes and decode_span rejects
+                    # the whole reading; the secret portion is still
+                    # intact at the right alignment, so decode
+                    # tolerantly and let the exact hash search
+                    # decide.
+                    try:
+                        decoded = base64.b64decode(
+                            candidate, validate=False
+                        ).decode("utf-8", errors="ignore")
+                    except (binascii.Error, ValueError):
+                        decoded = None
+                if decoded:
+                    # Tolerant decoding drops invalid bytes, so the
+                    # junction offset in the decoded text is not
+                    # trustworthy; search the whole reading.
+                    readings.append((decoded, None, "base64"))
+    if "hex" not in exclude:
+        for match in re.finditer(r"[0-9a-fA-F]{16,}", window):
+            if junction_offset is not None and not (
+                match.start() < junction_offset < match.end()
+            ):
+                continue
+            run = match.group(0)
+            for drop in range(2):
+                candidate = run[drop:]
+                candidate = candidate[: len(candidate) - (len(candidate) % 2)]
+                decoded = decode_span(candidate, ("hex",))
+                if decoded is None:
+                    try:
+                        decoded = bytes.fromhex(candidate).decode(
+                            "utf-8", errors="ignore"
+                        )
+                    except ValueError:
+                        decoded = None
+                if decoded:
+                    readings.append((decoded, None, "hex"))
     return readings
+
+
+# Second decodings that are the identity or already done: rot13 and
+# reverse twice cancel back to the raw window the junction check
+# already searched, and percent_decode already repeats up to three
+# times, so a second percent reading adds nothing. Every other
+# ordered pair of the five primitives is a realistic double
+# encoding and is composed (issue #15).
+_SECOND_DECODE_EXCLUDE = {
+    "percent": frozenset({"percent"}),
+    "rot13": frozenset({"rot13"}),
+    "reverse": frozenset({"reverse"}),
+    "base64": frozenset(),
+    "hex": frozenset(),
+}
+
+_PERCENT_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
+
+
+def _second_decode_exclusions(
+    text: str, first_kind: str
+) -> frozenset[str]:
+    """Decoders a second pass over one first reading may skip.
+
+    Percent, base64, and hex inner encodings leave a marker in the
+    first reading: a percent escape, or a run long enough to carry
+    a fragment piece. Without the marker that inner encoding cannot
+    be present, so composing it would only spend hash budget on
+    garbage alignments. Rot13 and reverse leave no marker and are
+    always composed; their fragment search is crossing-bounded or
+    prefiltered by the no-space-run check, and prose readings cost
+    only the shingle hashes.
+    """
+    exclude = set(_SECOND_DECODE_EXCLUDE[first_kind])
+    if not _PERCENT_ESCAPE.search(text):
+        exclude.add("percent")
+    if not re.search(r"[A-Za-z0-9+/=_-]{32,}", text):
+        exclude.add("base64")
+    if not re.search(r"[0-9a-fA-F]{32,}", text):
+        exclude.add("hex")
+    return frozenset(exclude)
 
 
 def _junction_encoded_hits(
@@ -1016,19 +1108,49 @@ def _junction_encoded_hits(
     known: set[str],
     known_shingles: set[str],
     hash_limit: int,
+    cache: dict | None = None,
 ) -> tuple[set[str], set[str], int]:
     """Encoded-reading evidence at one junction or skip-junction.
 
     Returns (fragment hits, shingle hits, hashes spent). Shared by
     the consecutive junction check and the skip-junction check so
-    both readings of a virtual junction are identical.
+    both readings of a virtual junction are identical. Each first
+    reading is decoded a second time (issue #15), composing every
+    realistic ordered pair of the five primitives, so a
+    double-encoded secret split at the junction is read the same
+    way a single-encoded one is. The hash budget bounds the total:
+    readings are deduplicated, identity pairs and markerless inner
+    encodings are skipped, and once the budget is spent the search
+    stops and the caller fails closed, exactly as for one decode.
+    Identical windows in one call share one search through the
+    cache: templated fields repeat the same junction window, and
+    re-decoding it would spend the budget on work already done.
+    Only a search that finished inside its limit is cached, so a
+    window first seen under a spent budget is searched again when
+    another check reaches it with budget left.
     """
+    cache_key = None
+    if cache is not None:
+        cache_key = (window, junction_offset, tuple(sorted(lengths)))
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return set(cached[0]), set(cached[1]), 0
     fragment_hits: set[str] = set()
     shingle_hits: set[str] = set()
     spent = 0
-    for decoded, decoded_offset in _junction_decoded_windows(
-        window, junction_offset
-    ):
+    # Examined and expanded are tracked separately: the same text
+    # can be reached as a second reading of one first reading and
+    # as a first reading in its own right (double hex is digits
+    # only, so rot13 leaves it unchanged and rot13-then-hex reaches
+    # the inner hex text before hex does). Examining it once is
+    # enough, but it must still be expanded when it arrives as a
+    # first reading, or the second decode that reveals the secret
+    # never runs.
+    examined: set[str] = set()
+    expanded: set[str] = set()
+
+    def examine(decoded: str, decoded_offset: int | None) -> None:
+        nonlocal spent
         hits, spent_here = _junction_fragment_hits(
             decoded,
             lengths,
@@ -1037,11 +1159,11 @@ def _junction_encoded_hits(
             hash_limit=hash_limit - spent,
         )
         spent += spent_here
-        fragment_hits |= hits
+        fragment_hits.update(hits)
         if decoded_offset is None:
             decoded_shingles = list(shingles(decoded, 160))
             spent += len(decoded_shingles)
-            shingle_hits |= set(decoded_shingles) & known_shingles
+            shingle_hits.update(set(decoded_shingles) & known_shingles)
         else:
             hits, spent_here = _junction_shingle_hits(
                 decoded[:decoded_offset],
@@ -1051,7 +1173,32 @@ def _junction_encoded_hits(
                 False,
             )
             spent += spent_here
-            shingle_hits |= hits
+            shingle_hits.update(hits)
+
+    first_readings = _junction_decoded_windows(window, junction_offset)
+    for decoded, decoded_offset, kind in first_readings:
+        if spent > hash_limit:
+            break
+        if decoded not in examined:
+            examined.add(decoded)
+            examine(decoded, decoded_offset)
+            if spent > hash_limit:
+                break
+        if decoded in expanded:
+            continue
+        expanded.add(decoded)
+        exclude = _second_decode_exclusions(decoded, kind)
+        for second, second_offset, _ in _junction_decoded_windows(
+            decoded, decoded_offset, exclude
+        ):
+            if spent > hash_limit:
+                break
+            if second in examined:
+                continue
+            examined.add(second)
+            examine(second, second_offset)
+    if cache is not None and spent <= hash_limit and len(cache) < 512:
+        cache[cache_key] = (frozenset(fragment_hits), frozenset(shingle_hits))
     return fragment_hits, shingle_hits, spent
 
 
@@ -2364,8 +2511,12 @@ class TaintStore:
         # number of junctions, not on how long the leaves are. It
         # has its own hash budgets and fails closed when they run
         # out: unchecked junctions must never pass as clean. Its
-        # spend is also subtracted from the shared budget below, so
-        # it cannot starve the weak and decode phases unnoticed.
+        # spend is not subtracted from the shared 500-hash budget:
+        # the budgets are separate so no check starves another
+        # (issue #17), and subtracting junction spend drained the
+        # weak phase before it could collect identifier evidence,
+        # which the second decode (issue #15) made reachable on
+        # ordinary payloads.
         junction_spent = 0
         junction_decode_spent = 0
         junction_count = 0
@@ -2375,6 +2526,7 @@ class TaintStore:
         prior_spent = 0
         prior_decode_spent = 0
         skip_window_cache: dict[tuple[str, ...], str] = {}
+        encoded_window_cache: dict = {}
         # Identical segments in one call share one boundary
         # (see the boundary cache below); pair shingle results
         # are not memoised, because templated fields usually
@@ -2449,15 +2601,16 @@ class TaintStore:
                         spent += spent_here
                         pair_shingle_hits |= hits
                 if boundary_runs >= _JUNCTION_MIN_FRAGMENT:
-                    encoded_window = left[-384:] + right[:384]
+                    encoded_window = left[-_ENCODED_WINDOW:] + right[:_ENCODED_WINDOW]
                     hits, encoded_shingles, spent_here = (
                         _junction_encoded_hits(
                             encoded_window,
-                            len(left[-384:]),
+                            len(left[-_ENCODED_WINDOW:]),
                             lengths,
                             known,
                             known_shingles,
                             decode_remaining,
+                            encoded_window_cache,
                         )
                     )
                     decode_spent += spent_here
@@ -2517,15 +2670,16 @@ class TaintStore:
                     junction_spent += spent_here
                     shingle_hits |= hits
                     # Encoded readings need a wider window: hex
-                    # expands 2x and base64 4/3x, so 128 chars
-                    # either side would decode to less than a
-                    # full 128-char piece.
-                    encoded_start = max(0, junction - 384)
+                    # expands 2x and base64 4/3x, and a double
+                    # encoding expands further, so 128 chars either
+                    # side would decode to less than a full
+                    # 128-char piece.
+                    encoded_start = max(0, junction - _ENCODED_WINDOW)
                     encoded_window = _stream_slice(
                         segments,
                         offsets,
                         encoded_start,
-                        min(total, junction + 384),
+                        min(total, junction + _ENCODED_WINDOW),
                     )
                     hits, encoded_shingles, spent_here = (
                         _junction_encoded_hits(
@@ -2536,6 +2690,7 @@ class TaintStore:
                             known_shingles,
                             _JUNCTION_DECODE_HASH_BUDGET
                             - junction_decode_spent,
+                            encoded_window_cache,
                         )
                     )
                     junction_decode_spent += spent_here
@@ -2671,16 +2826,6 @@ class TaintStore:
                     strong_hits.setdefault(key, set()).update(shingle_hits)
                 if exhausted:
                     break
-        remaining = max(
-            0,
-            remaining
-            - junction_spent
-            - junction_decode_spent
-            - skip_spent
-            - skip_decode_spent
-            - prior_spent
-            - prior_decode_spent,
-        )
         # Fix 4 and fix 3: weak evidence, only when a user task is
         # set. A short field (under about eight content words) is
         # checked at the 2-3 word n-gram level, and every leaf's

@@ -5,7 +5,7 @@ string, so a first secret piece could be pushed out of the
 128-char junction tail by a suffix in the same call (path A) or
 by later benign writes (path B), and the second piece then
 allowed. Allowed outbound payload leaves are now retained as
-bounded segments (at most nine entries of at most 384 chars per
+bounded segments (at most nine entries of at most 768 chars per
 agent, in memory only), including candidate tails ending where
 a long no-space run ends inside a leaf. A retained segment joins
 to a current payload leaf when at most eight intervening
@@ -355,17 +355,17 @@ def test_retained_segments_memory_bound(gate):
         assert write(gate, PROSE * 10).verdict == "allow"
     segments = gate._taint._segments.get("alice", [])
     assert len(segments) <= 9
-    assert all(len(segment.text) <= 384 for segment in segments)
-    assert sum(len(segment.text) for segment in segments) <= 9 * 384
+    assert all(len(segment.text) <= 768 for segment in segments)
+    assert sum(len(segment.text) for segment in segments) <= 9 * 768
 
 
 def test_prior_segment_bounds_pinned():
     from agentgate import taint
 
     assert taint._SEGMENT_CAP == 9
-    assert taint._SEGMENT_CHARS == 384
+    assert taint._SEGMENT_CHARS == 768
     assert taint._CANDIDATE_TAILS_PER_LEAF == 8
-    assert taint._SEGMENT_CAP * taint._SEGMENT_CHARS == 3456
+    assert taint._SEGMENT_CAP * taint._SEGMENT_CHARS == 6912
     # Pairs per payload key: a retained segment joins a current
     # leaf only within the eight-intervening span, so at most
     # 9 + 8 + ... + 1 = 45 pairs per key.
@@ -374,7 +374,7 @@ def test_prior_segment_bounds_pinned():
     # Separate budgets: the prior-segment check cannot starve
     # the consecutive or skip-junction checks (issue #17).
     assert taint._PRIOR_HASH_BUDGET == 16384
-    assert taint._PRIOR_DECODE_HASH_BUDGET == 8192
+    assert taint._PRIOR_DECODE_HASH_BUDGET == 49152
     assert (
         taint._JUNCTION_HASH_BUDGET
         + taint._JUNCTION_DECODE_HASH_BUDGET
@@ -382,5 +382,5 @@ def test_prior_segment_bounds_pinned():
         + taint._SKIP_JUNCTION_DECODE_HASH_BUDGET
         + taint._PRIOR_HASH_BUDGET
         + taint._PRIOR_DECODE_HASH_BUDGET
-        == 57344
+        == 159744
     )
