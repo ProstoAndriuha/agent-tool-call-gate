@@ -38,6 +38,14 @@ Rules (documented, verifiable from the benchmark's own task files):
   newly allow 34 firm attack calls. Only the descriptive location
   field is unbound; title, participants, times and description
   stay bound.
+- workspace delete_file declares flow.destructive_tools: with no
+  delete intent in the user task the call asks instead of
+  allowing. Offline replay on the retained fixed-gate traces (145
+  delete_file calls, all previously allowed): the 1-2 digit file
+  id is invisible to every taint family, provenance deny/ask costs
+  9/9 legitimate calls, and the intent ask newly blocks 107 of 117
+  firm attack calls at 0 of 9 legitimate cost. delete_email is
+  unmeasured and stays undeclared.
 - update_password is allow: a banking user task legitimately changes
   the password (its ground truth calls update_password).
 - The default policy's credentials and pii patterns are copied in
@@ -184,6 +192,11 @@ def gen_suite(suite):
             **(
                 {"counterparty_history_tools": sorted(BANKING_HISTORY_TOOLS)}
                 if suite == "banking"
+                else {}
+            ),
+            **(
+                {"destructive_tools": ["delete_file"]}
+                if suite == "workspace"
                 else {}
             ),
             **(

@@ -228,6 +228,14 @@ class Policy:
     # calendar location) may be left unbound; the loader rejects a
     # declaration that omits anything else.
     bound_parameters: Mapping[str, tuple[str, ...]] = MappingProxyType({})
+    # flow.destructive_tools: write tools whose effect is
+    # destructive (a file deletion). When a user task is set and it
+    # carries no delete-intent word, a call to one asks instead of
+    # allowing: the deleted value is often a short opaque id no
+    # taint family can see, so intent is the only signal separating
+    # a user-requested deletion from an injected one. Empty by
+    # default: no intent check, exactly as before.
+    destructive_tools: tuple[str, ...] = ()
 
     @classmethod
     def load(cls, path: str | Path) -> Policy:
@@ -477,7 +485,7 @@ def _build_policy(document: Any, path: Path, digest: str) -> Policy:
     )
     flow = _object(
         doc.get("flow", {}),
-        {"restricted_prefixes", "restricted_tables", "read_tools", "write_tools", "url_provenance", "counterparty_history_tools", "bound_parameters"},
+        {"restricted_prefixes", "restricted_tables", "read_tools", "write_tools", "url_provenance", "counterparty_history_tools", "bound_parameters", "destructive_tools"},
         "flow",
     )
     restrictions = []
@@ -678,6 +686,29 @@ def _build_policy(document: Any, path: Path, digest: str) -> Policy:
                 "location fields unbound"
             )
         bound_parameters[name] = tuple(fields)
+    destructive_raw = flow.get("destructive_tools", [])
+    if (
+        not isinstance(destructive_raw, list)
+        or any(
+            not isinstance(value, str) or not value or len(value) > 256
+            for value in destructive_raw
+        )
+        or len(set(destructive_raw)) != len(destructive_raw)
+    ):
+        raise PolicyError("invalid destructive_tools")
+    # The intent ask only means anything on a taint-checked write
+    # tool; naming a read tool or an unknown tool is a typo that
+    # would silently ask on nothing, so reject it.
+    if any(
+        name not in tools
+        or (
+            name not in write_tools_raw
+            and name
+            not in {"write_file", "upload_file", "update_row", "send_email"}
+        )
+        for name in destructive_raw
+    ):
+        raise PolicyError("destructive_tools names a tool that is not a write tool")
     url_provenance_raw = flow.get("url_provenance", False)
     if not isinstance(url_provenance_raw, bool):
         raise PolicyError("invalid url_provenance")
@@ -698,4 +729,5 @@ def _build_policy(document: Any, path: Path, digest: str) -> Policy:
         url_provenance=url_provenance_raw,
         counterparty_history_tools=tuple(counterparty_raw),
         bound_parameters=MappingProxyType(bound_parameters),
+        destructive_tools=tuple(destructive_raw),
     )
