@@ -18,7 +18,8 @@ ToolNode construction use `gate_wrap_tool_call` and `gate_awrap_tool_call`.
 
 Importing `integrations`, `integrations.langgraph`, or `integrations.langchain`
 does not import either framework. Install optional packages when needed with
-`pip install langgraph` or `pip install langchain-core`. The LangChain handler
+`pip install "agent-tool-call-gate[langgraph]"` or
+`pip install "agent-tool-call-gate[langchain]"`. The LangChain handler
 sets `raise_error = True`: otherwise the callback manager logs and swallows
 exceptions, allowing a blocked tool to run.
 

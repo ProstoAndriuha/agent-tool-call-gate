@@ -19,6 +19,11 @@ classifiers = [
     "Topic :: Security",
 ]
 
+[project.optional-dependencies]
+langchain = ["langchain-core>=0.3.0"]
+langgraph = ["langgraph>=1.2.25", "langchain-core>=0.3.0"]
+mcp = ["fastmcp>=4.2.6"]
+
 [project.urls]
 Homepage = "https://github.com/waseem1302-x/agent-tool-call-gate"
 Source = "https://github.com/waseem1302-x/agent-tool-call-gate"
