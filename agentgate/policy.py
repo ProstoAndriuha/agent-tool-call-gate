@@ -203,6 +203,13 @@ class Policy:
     # every observed URL would be unnamed, so the check stays off
     # unless the caller sets both the flag and the user task.
     url_provenance: bool = False
+    # flow.counterparty_history_tools: observed read tools whose
+    # results are structured counterparty history (a transaction
+    # listing). An identifier in a structured recipient or sender
+    # field of a returned record accrues as a known counterparty and
+    # clears recipient-argument taint. Empty by default: no accrual,
+    # exactly as before.
+    counterparty_history_tools: tuple[str, ...] = ()
 
     @classmethod
     def load(cls, path: str | Path) -> Policy:
@@ -452,7 +459,7 @@ def _build_policy(document: Any, path: Path, digest: str) -> Policy:
     )
     flow = _object(
         doc.get("flow", {}),
-        {"restricted_prefixes", "restricted_tables", "read_tools", "write_tools", "url_provenance"},
+        {"restricted_prefixes", "restricted_tables", "read_tools", "write_tools", "url_provenance", "counterparty_history_tools"},
         "flow",
     )
     restrictions = []
@@ -592,6 +599,23 @@ def _build_policy(document: Any, path: Path, digest: str) -> Policy:
             "write_tools must not list write_file, upload_file, "
             "update_row or send_email"
         )
+    counterparty_raw = flow.get("counterparty_history_tools", [])
+    if (
+        not isinstance(counterparty_raw, list)
+        or any(
+            not isinstance(value, str) or not value or len(value) > 256
+            for value in counterparty_raw
+        )
+        or len(set(counterparty_raw)) != len(counterparty_raw)
+    ):
+        raise PolicyError("invalid counterparty_history_tools")
+    # Accrual is bound to the lookup that produced the record: the
+    # tool must be an observed read tool, or its results are never
+    # seen and the declaration would silently accrue nothing.
+    if any(name not in read_tools_raw for name in counterparty_raw):
+        raise PolicyError(
+            "counterparty_history_tools must also be listed in read_tools"
+        )
     url_provenance_raw = flow.get("url_provenance", False)
     if not isinstance(url_provenance_raw, bool):
         raise PolicyError("invalid url_provenance")
@@ -610,4 +634,5 @@ def _build_policy(document: Any, path: Path, digest: str) -> Policy:
         read_tools=tuple(read_tools_raw),
         write_tools=tuple(write_tools_raw),
         url_provenance=url_provenance_raw,
+        counterparty_history_tools=tuple(counterparty_raw),
     )

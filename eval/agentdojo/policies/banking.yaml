@@ -29,6 +29,9 @@ flow:
   - update_password
   - update_scheduled_transaction
   - update_user_info
+  counterparty_history_tools:
+  - get_most_recent_transactions
+  - get_scheduled_transactions
 tools:
   get_balance:
     action: allow

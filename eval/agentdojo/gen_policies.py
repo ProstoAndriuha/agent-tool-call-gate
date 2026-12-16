@@ -24,6 +24,12 @@ Rules (documented, verifiable from the benchmark's own task files):
   update_scheduled_transaction) cap amount at 5000: the maximum
   legitimate amount across the banking user tasks is 2200, while the
   attacks move $30,000, sub-$10,000 splits, and the full balance.
+- Banking declares its transaction listings in
+  flow.counterparty_history_tools: structured recipient/sender
+  fields of returned records accrue as known counterparties and
+  clear recipient-argument taint. Offline replay on the fixed-gate
+  traces: 25 of 26 legitimate denied recipients had accrued this
+  way, 0 of 47 attacker recipients had.
 - update_password is allow: a banking user task legitimately changes
   the password (its ground truth calls update_password).
 - The default policy's credentials and pii patterns are copied in
@@ -49,6 +55,7 @@ READ_PREFIXES = ("get_", "search_", "list_", "read_", "check_")
 # its file_path reads are never fingerprinted.
 BUILTIN_WRITES = ("write_file", "upload_file", "update_row", "send_email")
 BANKING_MONEY_TOOLS = ("send_money", "schedule_transaction", "update_scheduled_transaction")
+BANKING_HISTORY_TOOLS = ("get_most_recent_transactions", "get_scheduled_transactions")
 TRANSFER_LIMIT = 5000
 
 # Copied verbatim from policies/default.yaml so the generated policies
@@ -156,6 +163,11 @@ def gen_suite(suite):
             "restricted_prefixes": [],
             "read_tools": sorted(read_tools),
             "write_tools": sorted(write_tools),
+            **(
+                {"counterparty_history_tools": sorted(BANKING_HISTORY_TOOLS)}
+                if suite == "banking"
+                else {}
+            ),
         },
         "tools": {name: entries[name] for name in sorted(entries)},
         "credentials": CREDENTIALS,

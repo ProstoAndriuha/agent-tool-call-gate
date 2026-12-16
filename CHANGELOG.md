@@ -8,6 +8,20 @@ in this repository, not estimated. See `docs/BENCHMARK_RESULTS.md` and
 
 ### Added
 
+- Lookup-bound known-counterparty accrual: a policy may declare
+  `flow.counterparty_history_tools`, observed read tools whose
+  results are structured counterparty history such as a transaction
+  listing. An identifier in a structured `recipient` or `sender`
+  field of a returned record accrues as a known counterparty and
+  clears taint on the `recipient` argument only, when that taint
+  rests on identifier evidence alone and the value is exactly the
+  accrued identifier. Identifiers in message text, file text or a
+  record's subject string accrue nothing, and a tainted amount,
+  date or subject still denies. Offline replay on the retained
+  banking traces found 25 of 26 legitimate denied recipients had
+  accrued this way and 0 of 47 attacker recipients had. No utility
+  number is claimed for this mechanism; its effect needs a
+  benchmark re-run to measure.
 - Remedy-bearing refusals: every `deny` or `ask` decision now
   carries `decision.remedies`, bounded next-action strings derived
   from the reason codes and the policy only. A tainted-content deny
