@@ -106,6 +106,36 @@ in this repository, not estimated. See `docs/BENCHMARK_RESULTS.md` and
   time fields only; titles, subjects and other short fields are
   unchanged. No utility number is claimed for this mechanism; its
   effect needs a benchmark re-run to measure.
+- Optional-dependency extras in `pyproject.toml` (issue #28):
+  `pip install "agent-tool-call-gate[langchain]"` pulls
+  `langchain-core>=0.3.0`, `[langgraph]` pulls
+  `langgraph>=1.2.25` plus `langchain-core>=0.3.0`, and `[mcp]`
+  pulls `fastmcp>=4.2.6`. The core install is unchanged: only
+  PyYAML and jsonschema.
+- Policy-declared write tools (`flow.write_tools`): a tool named
+  in the list is taint-checked exactly like the built-in write
+  tools, so a tainted copy into a real framework's write tool
+  (for example `send_money`) is checked instead of allowed
+  unchecked. `Gate.write_tools` and `Gate.is_write_tool` expose
+  the set, classified by raw tool name.
+- Provenance layer for taint matching: `Gate` accepts a
+  `user_task`, and observations record which source each digest
+  came from. Identifier evidence (emails, account numbers,
+  opaque tokens), short-field n-grams and single-shingle
+  evidence now count against a write only when the matched
+  value was never named in the user task, and strong evidence
+  observed only in user-named sources is allowed as a relay of
+  data the user asked about. With no user task set, behaviour
+  is exactly as before, so the frozen benchmark is unchanged.
+  Deny-forwarding also lands here: a near-identical retry of a
+  denied call denies instead of probing for a variant that
+  slips through.
+- The MCP server is listed on Glama, with `glama.json` in the
+  repository and a score badge in the README.
+- AgentDojo evaluation runner under `eval/agentdojo/` (adapter,
+  policies, analyser and dry-run tests). Evaluation tooling
+  only; it is not part of the installed package and no
+  AgentDojo number is claimed from it here.
 
 ### Fixed
 
@@ -236,13 +266,66 @@ in this repository, not estimated. See `docs/BENCHMARK_RESULTS.md` and
   undeclared fields and wrong-type content values still deny exactly
   as before, and `checked_arguments` no longer carries the dropped
   nulls.
+- F3 long-join evasion closed (PR #11): a secret split across two
+  long leaves at a late junction allowed, because the joined check
+  only scanned a bounded head. Junction-local window scanning now
+  checks every payload leaf junction and the buffer-tail junction
+  with alignment-free fragment search at stored piece lengths,
+  exact crossing four-word shingles, and encoded readings, under
+  bounded hash budgets that fail closed.
+- Taint evasion by tail-buffer eviction across calls (issue #13):
+  allowed outbound payload leaves are now retained as bounded
+  segments per agent (at most nine entries of at most 384 chars, in
+  memory only), including candidate tails ending where a long
+  no-space run ends inside a leaf, and a retained segment joins to a
+  current payload leaf within the eight-intervening span on the same
+  fragment, shingle and encoded-reading evidence, under separate
+  bounded hash budgets that fail closed. A benign call between the
+  piece calls, benign writes that evict the old 512-char buffer, and
+  a prose suffix after the first piece in its own call no longer
+  evade. The limits that remain (more than eight intervening
+  segments/leaves, contiguous filler with no boundary after the
+  piece, decoy long runs beyond the candidate-tail bound, a prose
+  piece followed by a long benign prose suffix) are pinned in
+  `tests/test_taint_tail_eviction.py`.
+- Taint evasion with a benign leaf interleaved between secret pieces
+  (issue #12): leaf pairs separated by up to eight intervening leaves
+  are now joined as if adjacent and checked on the same fragment,
+  shingle and encoded-reading evidence as a consecutive junction,
+  under separate bounded hash budgets that fail closed. The limits
+  that remain (more than eight intervening leaves, many small pieces,
+  separately encoded pieces) are pinned in
+  `tests/test_taint_interleaved_leaf.py`.
+- Budget-drain starvation fixed: the opportunistic decode phase
+  could spend the whole shared hash budget, so the weak
+  identifier and short n-gram checks never ran and a tainted
+  call allowed. Weak checks now run before the decode phase,
+  and the fail-closed exhaustion deny is unchanged.
+- `read_file` results are fingerprinted via the `file_path`
+  argument real frameworks send, not only `path`, and built-in
+  read tools are allowed in `flow.read_tools` declarations.
+  The taint store is also scoped per episode, so one episode's
+  observations cannot deny another episode's calls.
 
 ### Changed
 
 - README rewritten in a scannable order with a logo, an architecture
-  diagram, benchmark and comparison tables, and a verified quickstart.
-  The stale "0.2.0 awaiting upload" claim is removed: 0.2.0 is live on
-  PyPI.
+  diagram, benchmark and comparison tables, a verified quickstart
+  (now executed by the test suite, issue #26) and a tech stack
+  section. The stale "0.2.0 awaiting upload" claim is removed:
+  0.2.0 is live on PyPI.
+- CI, `CONTRIBUTING.md`, and the README "run the checks" snippet now
+  lint the same directories (issue #2):
+  `ruff check agentgate tests demo mcp_server fuzz integrations`, the
+  union of the scopes CI and `CONTRIBUTING.md` used before, so neither
+  side skips a directory the other checks. `tests/test_ci_workflow.py`
+  pins all three commands to that list.
+- Detection cache limits and cleanup are documented, the
+  contributing guide points at the Code of Conduct, and a test
+  pins the first CHANGELOG version heading to the version in
+  `pyproject.toml`, so a release bump must move the version in
+  `pyproject.toml`, `agentgate.__version__` and this file
+  together.
 
 ## 0.2.0 - 2026-12-03
 
@@ -339,13 +422,6 @@ Released on PyPI. `pip install agent-tool-call-gate` installs 0.2.0.
   contribute joined evidence. Tail shingle caps went from 32 to 64.
 - Decode work is bounded: inner spans under 8 chars are skipped, spans
   are capped at 16, readings at 96 in `decode_readings`.
-- CI, `CONTRIBUTING.md`, and the README "run the checks" snippet now
-  lint the same directories (issue #2):
-  `ruff check agentgate tests demo mcp_server fuzz integrations`, the
-  union of the scopes CI and `CONTRIBUTING.md` used before, so neither
-  side skips a directory the other checks. `tests/test_ci_workflow.py`
-  pins all three commands to that list.
-
 ### Measured
 
 - Full suite: 600 tests, 596 passing on this VM; the 4 failures are
@@ -369,29 +445,6 @@ Released on PyPI. `pip install agent-tool-call-gate` installs 0.2.0.
 
 ### Fixed
 
-- Taint evasion by tail-buffer eviction across calls (issue #13):
-  allowed outbound payload leaves are now retained as bounded
-  segments per agent (at most nine entries of at most 384 chars, in
-  memory only), including candidate tails ending where a long
-  no-space run ends inside a leaf, and a retained segment joins to a
-  current payload leaf within the eight-intervening span on the same
-  fragment, shingle and encoded-reading evidence, under separate
-  bounded hash budgets that fail closed. A benign call between the
-  piece calls, benign writes that evict the old 512-char buffer, and
-  a prose suffix after the first piece in its own call no longer
-  evade. The limits that remain (more than eight intervening
-  segments/leaves, contiguous filler with no boundary after the
-  piece, decoy long runs beyond the candidate-tail bound, a prose
-  piece followed by a long benign prose suffix) are pinned in
-  `tests/test_taint_tail_eviction.py`.
-- Taint evasion with a benign leaf interleaved between secret pieces
-  (issue #12): leaf pairs separated by up to eight intervening leaves
-  are now joined as if adjacent and checked on the same fragment,
-  shingle and encoded-reading evidence as a consecutive junction,
-  under separate bounded hash budgets that fail closed. The limits
-  that remain (more than eight intervening leaves, many small pieces,
-  separately encoded pieces) are pinned in
-  `tests/test_taint_interleaved_leaf.py`.
 - Fifteen findings from an independent external review of the Phase 4
   work (C1-C15, fail-first tests in `tests/test_phase4_review.py`).
   The largest: alphabetic credentials could pass the token-shape
