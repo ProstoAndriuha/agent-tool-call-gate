@@ -373,14 +373,17 @@ def test_prior_segment_bounds_pinned():
     assert sum(range(1, span + 2)) == 45
     # Separate budgets: the prior-segment check cannot starve
     # the consecutive or skip-junction checks (issue #17).
+    # Budgets scale per pair from these bases to absolute caps.
     assert taint._PRIOR_HASH_BUDGET == 16384
     assert taint._PRIOR_DECODE_HASH_BUDGET == 49152
+    assert taint._PRIOR_HASH_BUDGET_CAP == 65536
+    assert taint._PRIOR_DECODE_HASH_BUDGET_CAP == 458752
     assert (
-        taint._JUNCTION_HASH_BUDGET
-        + taint._JUNCTION_DECODE_HASH_BUDGET
-        + taint._SKIP_JUNCTION_HASH_BUDGET
-        + taint._SKIP_JUNCTION_DECODE_HASH_BUDGET
-        + taint._PRIOR_HASH_BUDGET
-        + taint._PRIOR_DECODE_HASH_BUDGET
-        == 159744
+        taint._JUNCTION_HASH_BUDGET_CAP
+        + taint._JUNCTION_DECODE_HASH_BUDGET_CAP
+        + taint._SKIP_JUNCTION_HASH_BUDGET_CAP
+        + taint._SKIP_JUNCTION_DECODE_HASH_BUDGET_CAP
+        + taint._PRIOR_HASH_BUDGET_CAP
+        + taint._PRIOR_DECODE_HASH_BUDGET_CAP
+        == 1966080
     )

@@ -321,16 +321,16 @@ def test_benign_call_between_piece_calls_denies(tmp_path):
 
 def test_worst_case_work_per_call_is_bounded_and_pinned():
     # Worst case when the consecutive junction, skip-junction
-    # and prior-segment checks all run in one call (issue #17
-    # interaction): at most 512 consecutive junctions, 4,096
-    # skip pairs and 45 prior pairs per payload key are
-    # examined, and the hash budgets total 4,096 + 24,576
-    # consecutive plus 16,384 + 49,152 skip plus 16,384 + 49,152
-    # prior = 159,744 hashes. Budgets are checked after each
-    # junction or pair, so spend can pass a budget only by that
-    # one junction's or pair's bounded window work, and then
-    # the call fails closed. Separate budgets mean no check
-    # starves another.
+    # and prior-segment checks all run in one call (issue #17):
+    # at most 512 consecutive junctions, 4,096 skip pairs and 45
+    # prior pairs per payload key are examined. Budgets scale
+    # per junction/pair from their bases to absolute caps
+    # totalling 65,536 + 196,608 consecutive plus 131,072 +
+    # 1,048,576 skip plus 65,536 + 458,752 prior = 1,966,080
+    # hashes. Budgets are checked after each junction or pair,
+    # so spend can pass a cap only by that one junction's or
+    # pair's bounded window work, and then the call fails
+    # closed. Separate budgets mean no check starves another.
     from agentgate import taint
 
     assert taint._JUNCTION_MAX == 512
@@ -342,14 +342,20 @@ def test_worst_case_work_per_call_is_bounded_and_pinned():
     assert taint._SKIP_JUNCTION_DECODE_HASH_BUDGET == 49152
     assert taint._PRIOR_HASH_BUDGET == 16384
     assert taint._PRIOR_DECODE_HASH_BUDGET == 49152
+    assert taint._JUNCTION_HASH_BUDGET_CAP == 65536
+    assert taint._JUNCTION_DECODE_HASH_BUDGET_CAP == 196608
+    assert taint._SKIP_JUNCTION_HASH_BUDGET_CAP == 131072
+    assert taint._SKIP_JUNCTION_DECODE_HASH_BUDGET_CAP == 1048576
+    assert taint._PRIOR_HASH_BUDGET_CAP == 65536
+    assert taint._PRIOR_DECODE_HASH_BUDGET_CAP == 458752
     assert (
-        taint._JUNCTION_HASH_BUDGET
-        + taint._JUNCTION_DECODE_HASH_BUDGET
-        + taint._SKIP_JUNCTION_HASH_BUDGET
-        + taint._SKIP_JUNCTION_DECODE_HASH_BUDGET
-        + taint._PRIOR_HASH_BUDGET
-        + taint._PRIOR_DECODE_HASH_BUDGET
-        == 159744
+        taint._JUNCTION_HASH_BUDGET_CAP
+        + taint._JUNCTION_DECODE_HASH_BUDGET_CAP
+        + taint._SKIP_JUNCTION_HASH_BUDGET_CAP
+        + taint._SKIP_JUNCTION_DECODE_HASH_BUDGET_CAP
+        + taint._PRIOR_HASH_BUDGET_CAP
+        + taint._PRIOR_DECODE_HASH_BUDGET_CAP
+        == 1966080
     )
 
 

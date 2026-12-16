@@ -347,12 +347,16 @@ def test_pre_upgrade_benign_prose_still_allows(tmp_path):
     reopened.close()
 
 
-def test_pre_upgrade_benign_long_token_fails_closed(tmp_path):
-    # Pinned cost of the fallback: a benign long-token payload split
-    # across leaves cannot be cleared while legacy piece lengths are
-    # unknown, so it denies as budget-exhausted instead of passing
-    # unchecked. Re-observing the source backfills the lengths and
-    # clears this (next test).
+def test_pre_upgrade_benign_long_token_allows_when_search_completes(
+    tmp_path,
+):
+    # Issue #17: the scaled junction budgets now cover the
+    # every-length legacy search for a two-leaf long-token
+    # payload, so the search completes and the benign payload
+    # allows instead of denying as budget-exhausted. The search
+    # is complete, not skipped: the unaligned split tests above
+    # still deny, and past the budget caps a legacy payload
+    # still fails closed (next assertion).
     reopened, _ = _legacy_gate(tmp_path)
     result = call(
         reopened,
@@ -361,8 +365,14 @@ def test_pre_upgrade_benign_long_token_fails_closed(tmp_path):
             "b" * 400 + ".signature" + "c" * 200,
         ],
     )
-    assert result.verdict == "deny"
-    assert result.reasons == ["taint:budget_exhausted"]
+    assert result.verdict == "allow"
+    many = call(
+        reopened,
+        [chr(97 + (i % 26)) * 200 for i in range(32)],
+        row_id=2,
+    )
+    assert many.verdict == "deny"
+    assert many.reasons == ["taint:budget_exhausted"]
     reopened.close()
 
 

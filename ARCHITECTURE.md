@@ -293,9 +293,11 @@ encodings aside, so a double-encoded secret split at a late
 junction is read the same way a single-encoded one is. The encoded
 window is 768 chars either side, enough for a whole 128-char piece
 percent-escaped over hex. Work is bounded: at most 4,096 pairs per
-call, 16,384 raw hashes and 49,152 encoded-reading hashes in budgets
-separate from the consecutive junction budgets, and every bound
-fails closed rather than passing unchecked pairs. Fragment and
+call, and hash budgets separate from the consecutive junction
+budgets that scale per pair examined from bases of 16,384 raw and
+49,152 encoded-reading hashes to absolute caps of 131,072 and
+1,048,576 (issue #17); every bound fails closed rather than
+passing unchecked pairs. Fragment and
 encoded searches run only when the no-space runs touching the two
 leaf boundaries could hold a stored piece between them.
 
@@ -322,16 +324,29 @@ payload leaf when at most eight intervening segments/leaves
 separate them, on the same fragment, shingle and encoded-reading
 evidence; prior-prior pairs are never re-joined, so already-sent
 content alone cannot deny a benign current call. Pairs per payload
-key are at most 45 by construction, under hash budgets (16,384 raw,
-49,152 encoded) separate from both junction budgets. Worst case for
-one call when all three checks run: at most 512 consecutive
+key are at most 45 by construction, under hash budgets scaling per
+pair from bases of 16,384 raw and 49,152 encoded hashes to caps of
+65,536 and 458,752, separate from both junction budgets. Worst case
+for one call when all three checks run: at most 512 consecutive
 junctions, 4,096 skip pairs and 45 prior pairs per payload key
-examined, and hash budgets totalling 4,096 + 24,576 consecutive plus
-16,384 + 49,152 skip plus 16,384 + 49,152 prior = 159,744 hashes;
-budgets are checked after each junction or pair, so spend passes a
-budget only by that one junction's or pair's bounded window work
-before the call fails closed. Separate budgets mean no check
-starves another (issue #17). The limits that remain are pinned by
+examined, and hash budget caps totalling 65,536 + 196,608
+consecutive plus 131,072 + 1,048,576 skip plus 65,536 + 458,752
+prior = 1,966,080 hashes; budgets are checked after each junction
+or pair, so spend passes a cap only by that one junction's or
+pair's bounded window work before the call fails closed. Separate
+budgets mean no check starves another. The scaling is measured
+(issue #17, 16 Dec 2026): fixed budgets denied benign writes from
+6 distinct hex fields, 8 distinct base64 or long-token fields, 16
+identical long-token fields, and 4 long-token fields when five
+extra credentials of varying lengths had been observed; with
+per-unit scaling and identical-search caching, 16 distinct hex,
+base64 and long-token fields allow, 64 identical long-token fields
+allow, and 8 long-token fields allow at seven observed fragment
+lengths, while 32 distinct hex fields still deny at the caps.
+Distinct prose fields are bound by the shared 500-hash leaf and
+joined budget instead: 16 fields of about 110 chars allow and 24
+deny, the documented operating limit for that shape; the operator
+splits the call. The limits that remain are pinned by
 tests: more than eight intervening leaves or segments, many small
 pieces no pair of which holds a whole fragment or shingle,
 separately encoded pieces, pieces in different payload keys,
