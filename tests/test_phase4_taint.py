@@ -251,6 +251,8 @@ def test_correction_replaces_taint_and_audits_exact_hashes_without_text(tmp_path
         "added_identifiers": added_identifiers,
         "removed_urls": removed_urls,
         "added_urls": added_urls,
+        "removed_counterparties": [],
+        "added_counterparties": [],
     }
     assert gate.audit.verify().ok
     assert ORIGINAL.encode() not in path.read_bytes()
@@ -348,6 +350,8 @@ def test_public_correction_is_audited_and_sanitises_actor_and_reason(tmp_path):
         "added_identifiers": [],
         "removed_urls": [],
         "added_urls": [],
+        "removed_counterparties": [],
+        "added_counterparties": [],
     }
     assert gate.audit.taint_rows() == [] and shingles(gate) == []
     assert write(gate, CORRECTED).verdict == "allow"
