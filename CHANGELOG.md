@@ -6,6 +6,18 @@ in this repository, not estimated. See `docs/BENCHMARK_RESULTS.md` and
 
 ## Unreleased
 
+### Added
+
+- Time-fields provenance allow: a date or time field (`date`,
+  `start_time`, `end_time`, `new_start_time`, `new_end_time`) whose
+  taint rests on short n-gram evidence alone is allowed when every
+  matched n-gram was observed in a source the user named and the
+  value parses as a date or time. Any other mechanism, any unnamed
+  match, or extra text in the field keeps the deny. The scope is
+  time fields only; titles, subjects and other short fields are
+  unchanged. No utility number is claimed for this mechanism; its
+  effect needs a benchmark re-run to measure.
+
 ### Fixed
 
 - A declared optional argument sent as JSON null is now treated as

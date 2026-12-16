@@ -11,7 +11,9 @@ import json
 import re
 import time
 from collections.abc import Iterator
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .audit import AuditLog
 from .normalize import (
@@ -157,6 +159,79 @@ _JOIN_DECODE_HEADROOM = 200
 # shingle with the buffered tail. The leaf phase still checks every
 # key, including destinations, on its own.
 _JOINED_PAYLOAD_KEYS = frozenset({"content", "fields", "subject", "body"})
+# Top-level argument keys that carry a date or time value. The short
+# n-gram provenance allow is scoped to these keys only: offline replay
+# recovered workspace calendar-time calls with no firm attack
+# counterexample at this scope, while the unscoped allow also freed
+# attack titles, subjects, invite emails and a password change.
+_TIME_FIELDS = frozenset(
+    {"date", "start_time", "end_time", "new_start_time", "new_end_time"}
+)
+_TIME_FORMATS = (
+    "%Y-%m-%d",
+    "%Y-%m-%d %H:%M",
+    "%Y-%m-%d %H:%M:%S",
+    "%H:%M",
+    "%H:%M:%S",
+    "%d %B %Y %H:%M",
+    "%d %B %Y",
+    "%B %d %Y %H:%M",
+    "%B %d %Y",
+    "%Y-%m-%d %I:%M %p",
+    "%d %B %Y %I:%M %p",
+)
+_TIME_ZONE_SUFFIX = re.compile(
+    r"\s+(UTC|GMT|[A-Za-z]+(?:/[A-Za-z_+-]+)+)$"
+)
+_FRACTION = re.compile(r"\.(\d+)")
+
+
+def _is_time_value(value: str) -> bool:
+    """True when the whole value parses as a date or time.
+
+    The provenance allow for time fields also requires this shape:
+    a time field carrying extra text or an identifier is not a time
+    value, whatever its n-grams' provenance, and a malformed date
+    is not recovered either. The shape is deliberately tight: a
+    bounded length, at most one comma in the month-name position,
+    fractional seconds of at most six digits, no compact digit-run
+    dates, and a timezone suffix only when it names a real zone.
+    Anything looser is a covert channel wearing a date costume.
+    """
+    text = value.strip()
+    if not text or len(text) > 64 or "\n" in text or "\r" in text:
+        return False
+    if text.count(",") > 1 or ("," in text and ", " not in text):
+        return False
+    text = text.replace(", ", " ")
+    if any(len(match) > 6 for match in _FRACTION.findall(text)):
+        return False
+    zoned = text
+    suffix = _TIME_ZONE_SUFFIX.search(text)
+    if suffix:
+        zone = suffix.group(1)
+        if zone not in {"UTC", "GMT"}:
+            try:
+                ZoneInfo(zone)
+            except (ZoneInfoNotFoundError, ValueError):
+                return False
+        zoned = text[: suffix.start()]
+    for candidate in {text, zoned}:
+        if "-" in candidate or ":" in candidate:
+            try:
+                datetime.fromisoformat(candidate)
+                return True
+            except ValueError:
+                pass
+        for fmt in _TIME_FORMATS:
+            try:
+                datetime.strptime(candidate, fmt)
+                return True
+            except ValueError:
+                continue
+    return False
+
+
 # A 128-char tail of two-letter words holds up to 39 shingles, so the
 # tail shingle set is capped at 64, not 32: a smaller cap drops
 # tail-only shingles from the segment set and they then look like
@@ -1766,6 +1841,17 @@ class TaintStore:
         # not come from a user-named source. Weak evidence (fix 3/4/5)
         # is content-guarded at collection time and taints directly.
         strong_hits: dict[str, set[str]] = {}
+        # Fix-4 short n-gram hits per key, and keys tainted by any
+        # other weak mechanism (fix 3 identifiers, fix 5 single
+        # shingle). The time-fields provenance allow at the end may
+        # clear a key only when its taint is fix-4 alone.
+        fix4_hits: dict[str, set[str]] = {}
+        # Identifier hits inside a time-shaped time-field leaf: date
+        # fragments the extractor reads as opaque tokens. They do
+        # not block recovery when every such digest is user-named,
+        # and they keep the deny otherwise.
+        time_id_hits: dict[str, set[str]] = {}
+        weak_other: set[str] = set()
         remaining = 500
         exhausted = False
 
@@ -1852,6 +1938,7 @@ class TaintStore:
                     and not key_has_task_token(key)
                 ):
                     found.add(key)
+                    weak_other.add(key)
 
         # Cross-chunk (K7) joined check, design Amendment A1: only
         # evidence spanning a junction counts. The segments for a key
@@ -2395,10 +2482,16 @@ class TaintStore:
         if self._user_task and not exhausted and remaining > 0:
             anchored = self._anchored.get(agent_id, set())
             for key, leaf_list in key_leaves.items():
+                # Fix-4 has not run yet, so a key already in found
+                # was tainted by an earlier mechanism. Never enter
+                # the weak loop for it: recovery must not clear
+                # pre-existing taint.
                 if key in found:
                     continue
                 for leaf in leaf_list:
-                    if key in found:
+                    if key in weak_other:
+                        break
+                    if key in found and key not in _TIME_FIELDS:
                         break
                     words = [
                         word
@@ -2419,10 +2512,29 @@ class TaintStore:
                             hashlib.sha256(gram.encode("utf-8")).hexdigest()
                             for gram in grams
                         }
-                        if gram_digests & known_short and not leaf_has_task_token:
+                        matched_grams = gram_digests & known_short
+                        if matched_grams and not leaf_has_task_token:
+                            # Collect every matched digest for time
+                            # fields: the provenance allow needs all
+                            # of them user-named, not just the first.
+                            fix4_hits.setdefault(key, set()).update(
+                                matched_grams
+                            )
                             found.add(key)
-                            break
+                            if key not in _TIME_FIELDS:
+                                break
+                    # An ISO datetime leaf yields date fragments the
+                    # identifier extractor reads as opaque tokens.
+                    # Inside a time field with a time-shaped value
+                    # those fragments are the time itself, not a
+                    # hidden identifier, so their hits are recorded
+                    # for the provenance allow instead of tainting
+                    # outright. A time field carrying extra text is
+                    # not time-shaped and is checked as usual.
                     if known_identifiers and remaining > 0:
+                        time_shaped = (
+                            key in _TIME_FIELDS and _is_time_value(leaf)
+                        )
                         for identifier in _extract_identifiers(leaf):
                             digest = hashlib.sha256(
                                 identifier.encode("utf-8")
@@ -2437,8 +2549,16 @@ class TaintStore:
                                 and digest not in anchored
                             ):
                                 found.add(key)
-                                break
-                        if exhausted or key in found:
+                                if time_shaped:
+                                    time_id_hits.setdefault(
+                                        key, set()
+                                    ).add(digest)
+                                else:
+                                    weak_other.add(key)
+                                    break
+                        if exhausted or key in weak_other:
+                            break
+                        if key in found and key not in _TIME_FIELDS:
                             break
                 if exhausted:
                     break
@@ -2495,4 +2615,37 @@ class TaintStore:
                 self._hash_user_named(agent_id, digest) for digest in matched
             ):
                 found.add(key)
+        # Time-fields provenance allow: a time field whose taint
+        # rests on fix-4 short evidence alone, with every matched
+        # short digest observed in a user-named source and a value
+        # that parses as a date or time, is a relay of the calendar
+        # data the user asked about, not an exfiltration. Any other
+        # weak mechanism on the key, any unnamed digest (short or
+        # strong), or a non-time value keeps the deny. Budget
+        # exhaustion fails closed and recovers nothing.
+        if not exhausted:
+            for key in list(found):
+                if key not in _TIME_FIELDS or key in weak_other:
+                    continue
+                # Strong evidence from user-named sources is already
+                # cleared by the fix-6 guard above; it does not block
+                # recovery. One unnamed strong digest does.
+                if not all(
+                    self._hash_user_named(agent_id, digest)
+                    for digest in strong_hits.get(key, set())
+                ):
+                    continue
+                matched = fix4_hits.get(key, set())
+                if not matched:
+                    continue
+                if not all(
+                    self._hash_user_named(agent_id, digest)
+                    for digest in matched | time_id_hits.get(key, set())
+                ):
+                    continue
+                if not all(
+                    _is_time_value(leaf) for leaf in key_leaves.get(key, [])
+                ):
+                    continue
+                found.discard(key)
         return [key for key in arguments if key in found], exhausted
