@@ -116,6 +116,14 @@ class AuditLog:
                 hash TEXT NOT NULL, ts REAL NOT NULL, episode TEXT NOT NULL DEFAULT '',
                 UNIQUE (agent_id, call_id, hash)
             )""")
+            # Known-counterparty accrual: hashes of identifiers seen
+            # in structured recipient/sender fields of records a
+            # declared history lookup returned. Hashes only.
+            self._connection.execute("""CREATE TABLE IF NOT EXISTS taint_counterparties (
+                agent_id TEXT NOT NULL, call_id TEXT NOT NULL, source TEXT NOT NULL,
+                hash TEXT NOT NULL, ts REAL NOT NULL, episode TEXT NOT NULL DEFAULT '',
+                UNIQUE (agent_id, call_id, hash)
+            )""")
             for table in ("taint", "taint_shingles"):
                 columns = {
                     row[1]
@@ -391,6 +399,27 @@ class AuditLog:
         except sqlite3.Error as exc:
             raise AuditError("could not read urls") from exc
 
+    def counterparty_rows(
+        self, episode: str | None = None
+    ) -> list[tuple[str, str, str, str, float]]:
+        if self._connection is None:
+            raise AuditError("audit log is closed")
+        try:
+            query = (
+                "SELECT agent_id, call_id, source, hash, ts "
+                "FROM taint_counterparties ORDER BY ts, rowid"
+            )
+            params: tuple = ()
+            if episode is not None:
+                query = (
+                    "SELECT agent_id, call_id, source, hash, ts "
+                    "FROM taint_counterparties WHERE episode=? ORDER BY ts, rowid"
+                )
+                params = (episode,)
+            return [tuple(row) for row in self._connection.execute(query, params)]
+        except sqlite3.Error as exc:
+            raise AuditError("could not read counterparties") from exc
+
     def replace_taint(
         self,
         agent_id: str,
@@ -405,6 +434,7 @@ class AuditLog:
         selectors: list[str] | None = None,
         url_hashes: list[str] | None = None,
         fragment_lengths: dict[str, int] | None = None,
+        counterparty_hashes: list[str] | None = None,
     ) -> None:
         if self._connection is None:
             raise AuditError("audit log is closed")
@@ -533,6 +563,17 @@ class AuditLog:
                 episode,
             )
             self._evict("taint_urls", agent_id, episode)
+            self._insert_fingerprints(
+                "taint_counterparties",
+                "hash",
+                agent_id,
+                call_id,
+                source,
+                counterparty_hashes or [],
+                ts,
+                episode,
+            )
+            self._evict("taint_counterparties", agent_id, episode)
             self._connection.execute("COMMIT")
         except (sqlite3.Error, ValueError, TypeError, OverflowError) as exc:
             if self._connection.in_transaction:
@@ -595,6 +636,7 @@ class AuditLog:
         identifier_hashes: list[tuple[str, bool]] | None = None,
         url_hashes: list[str] | None = None,
         fragment_lengths: dict[str, int] | None = None,
+        counterparty_hashes: list[str] | None = None,
     ) -> None:
         """Atomically replace a call's fingerprints and append the correction."""
         if self._connection is None:
@@ -608,6 +650,7 @@ class AuditLog:
                 ("taint_short", "hash", short_hashes or [], "short"),
                 ("taint_identifiers", "hash", [h for h, _ in (identifier_hashes or [])], "identifiers"),
                 ("taint_urls", "hash", url_hashes or [], "urls"),
+                ("taint_counterparties", "hash", counterparty_hashes or [], "counterparties"),
             ):
                 changes[f"removed_{family}"] = [
                     row[0]

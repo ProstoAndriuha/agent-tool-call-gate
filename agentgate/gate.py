@@ -771,7 +771,10 @@ class Gate:
             "[REDACTED:" in seen for seen in self._seen_at_start
         )
         self._taint = TaintStore(
-            self.audit, episode=episode_id or "", user_task=user_task
+            self.audit,
+            episode=episode_id or "",
+            user_task=user_task,
+            counterparty_tools=frozenset(self.policy.counterparty_history_tools),
         )
         self._user_task = user_task
         # Denied patterns (fix 8, Section 6): (agent, tool,
@@ -956,6 +959,7 @@ class Gate:
             observation.source,
             result,
             selectors=observation.selectors,
+            tool=observation.tool,
         )
         self._observed_reads.add(call_id)
 
@@ -1005,6 +1009,11 @@ class Gate:
             identifier_hashes=identifier_hashes,
             url_hashes=url_hashes,
             fragment_lengths=fragment_lengths,
+            counterparty_hashes=self._taint.counterparty_hashes(
+                observation.tool, corrected_text
+            )
+            if observation.source
+            else [],
         )
         self._taint._reload()
 
@@ -1460,7 +1469,14 @@ class Gate:
                 )
                 if len(pattern) >= 2:
                     self._denied_patterns.append((flow_agent, safe_tool, pattern))
-            elif verdict == "allow":
+            elif verdict == "allow" and not self._taint.recipient_accrued(
+                flow_agent, checked
+            ):
+                # A retry whose recipient has since accrued as a
+                # known counterparty is the recovery path, not a
+                # rephrased attack: forwarding does not block it.
+                # The call already passed every other check, so a
+                # tainted subject or amount still denies above.
                 current = frozenset(
                     (key, _canonical_arg(value))
                     for key, value in checked.items()

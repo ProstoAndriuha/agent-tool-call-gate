@@ -317,6 +317,8 @@ Attributes: `version`, `default_action`, `ask_threshold`,
 `credentials` and `pii` (named regex patterns),
 `restricted_prefixes`, `restricted_tables`, `read_tools` (tuple of
 tool names declared in `flow.read_tools`, empty when none are
+declared), `counterparty_history_tools` (tuple of tool names
+declared in `flow.counterparty_history_tools`, empty when none are
 declared), `policy_hash` (SHA-256
 of the policy file bytes), `path`. The loaded policy is deep-frozen,
 so no caller can mutate a rule after load. Every audit row records
@@ -328,6 +330,15 @@ name `read_file` or `query_db` (the built-ins keep their own scoped
 sources), and loading fails with `PolicyError` for a non-list, a
 non-string or empty entry, a duplicate, a name longer than 256
 characters, or a name with no tool rule.
+
+A tool listed in `flow.counterparty_history_tools` must also be
+listed in `flow.read_tools`. Its results are parsed as structured
+records (a YAML or JSON list of mappings); an identifier in a
+record's `recipient` or `sender` field accrues as a known
+counterparty and clears identifier taint on a later `recipient`
+argument carrying exactly that identifier. Identifiers in free
+text or in a record's other fields accrue nothing, and accrual
+never clears any other argument.
 
 ```python
 import tempfile

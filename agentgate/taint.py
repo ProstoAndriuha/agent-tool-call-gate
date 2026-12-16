@@ -15,6 +15,8 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import yaml
+
 from .audit import AuditLog
 from .normalize import (
     _LINE_BOUNDARY,
@@ -583,6 +585,66 @@ def _normalise_url(url: str) -> str:
 def _extract_urls(text: str) -> set[str]:
     """Normalised URLs in a text, for the read-side check (fix 9)."""
     return {_normalise_url(match.group(0)) for match in _URL_RE.finditer(text) if _normalise_url(match.group(0))}
+
+
+# Structured counterparty fields in a history record. Only these
+# two keys accrue, and only when the value is exactly one identifier.
+_COUNTERPARTY_FIELDS = ("recipient", "sender")
+
+
+def _counterparty_identifiers(text: str) -> set[str]:
+    """Identifiers in structured recipient/sender fields of records.
+
+    The observation must parse as data: a YAML or JSON list of
+    mappings (a transaction listing). A value accrues only when it
+    sits in a recipient or sender field of a record and is exactly
+    one identifier. Anything else accrues nothing: free text, a
+    single mapping, an identifier inside a subject string, and a
+    planted recipient line inside a quoted subject all stay subject
+    text once the record is parsed, so they cannot vouch for
+    themselves. Parse failure accrues nothing (fail closed).
+
+    The YAML node tree is walked directly, never constructed, so
+    anchors and aliases cannot expand a small listing into a large
+    one, and a record that repeats a counterparty field accrues
+    nothing from that field: duplicate keys are ambiguous data.
+    """
+    try:
+        root = yaml.compose(text[:_OBSERVATION_BYTE_BOUND])
+    except (yaml.YAMLError, RecursionError, ValueError):
+        return set()
+    if not isinstance(root, yaml.SequenceNode):
+        return set()
+    found: set[str] = set()
+    for record in root.value[:2000]:
+        if not isinstance(record, yaml.MappingNode):
+            continue
+        fields: dict[str, str] = {}
+        ambiguous: set[str] = set()
+        for key_node, value_node in record.value:
+            if not isinstance(key_node, yaml.ScalarNode):
+                continue
+            field = key_node.value
+            if field not in _COUNTERPARTY_FIELDS:
+                continue
+            if field in fields:
+                ambiguous.add(field)
+                continue
+            fields[field] = _counterparty_value(value_node)
+        for field, identifier in fields.items():
+            if identifier and field not in ambiguous:
+                found.add(identifier)
+    return found
+
+
+def _counterparty_value(node: Any) -> str:
+    """The identifier a structured field value carries, or ""."""
+    if not isinstance(node, yaml.ScalarNode) or node.tag != "tag:yaml.org,2002:str":
+        return ""
+    value = node.value.strip()
+    if not value or any(ch.isspace() for ch in value):
+        return ""
+    return value.lower() if value.lower() in _extract_identifiers(value) else ""
 
 
 def _canonical(path: str) -> str:
@@ -1527,7 +1589,13 @@ def _candidate_tail_positions(leaf: str) -> list[int]:
 
 
 class TaintStore:
-    def __init__(self, audit: AuditLog, episode: str = "", user_task: str = ""):
+    def __init__(
+        self,
+        audit: AuditLog,
+        episode: str = "",
+        user_task: str = "",
+        counterparty_tools: frozenset[str] = frozenset(),
+    ):
         self.audit = audit
         # Episode scope (Section 7): a store loads and stores rows for
         # its episode only, so one episode's fingerprints can never
@@ -1557,6 +1625,9 @@ class TaintStore:
         # consecutive-junction checks; segments add the leaf
         # boundaries the buffer string loses.
         self._segments: dict[str, list[_PriorSegment]] = {}
+        # Declared history lookup tools whose structured records
+        # accrue known counterparties. Empty: no accrual.
+        self._counterparty_tools = counterparty_tools
         self._reload()
 
     def set_user_task(self, task: str) -> None:
@@ -1658,6 +1729,9 @@ class TaintStore:
         self._urls: dict[str, set[str]] = {}
         for agent_id, _, _, digest, _ in self.audit.url_rows(self._episode):
             self._urls.setdefault(agent_id, set()).add(digest)
+        self._counterparties: dict[str, set[str]] = {}
+        for agent_id, _, _, digest, _ in self.audit.counterparty_rows(self._episode):
+            self._counterparties.setdefault(agent_id, set()).add(digest)
 
     def url_suspicious(self, agent_id: str, url: str) -> bool:
         """True when a read URL first appeared in observed text and
@@ -1716,6 +1790,7 @@ class TaintStore:
         source: str,
         text: str,
         selectors: tuple[str, ...] = (),
+        tool: str = "",
     ) -> None:
         (
             hashes,
@@ -1738,8 +1813,40 @@ class TaintStore:
             selectors=list(selectors),
             url_hashes=url_hashes,
             fragment_lengths=fragment_lengths,
+            counterparty_hashes=self.counterparty_hashes(tool, text)
+            if source
+            else [],
         )
         self._reload()
+
+    def counterparty_hashes(self, tool: str, text: str) -> list[str]:
+        """Accrued counterparty hashes from one history observation.
+
+        Only a policy-declared history tool accrues, and only from
+        structured recipient/sender fields of its returned records:
+        the accrual is bound to the lookup the agent issued, never
+        to identifier-shaped text in a message, file or subject.
+        """
+        if tool not in self._counterparty_tools:
+            return []
+        return sorted(
+            hashlib.sha256(identifier.encode("utf-8")).hexdigest()
+            for identifier in _counterparty_identifiers(text)
+        )
+
+    def recipient_accrued(self, agent_id: str, arguments: dict) -> bool:
+        """True when the recipient argument is exactly an accrued
+        known counterparty. Used to keep deny-forwarding from
+        blocking the recovery path accrual opens; it vouches for
+        the recipient value only, nothing else in the call."""
+        recipient = arguments.get("recipient")
+        if not isinstance(recipient, str):
+            return False
+        value = recipient.strip().lower()
+        if value not in _extract_identifiers(recipient.strip()):
+            return False
+        digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+        return digest in self._counterparties.get(agent_id, set())
 
     def correction_hashes(
         self, source: str, text: str
@@ -1851,6 +1958,10 @@ class TaintStore:
         # not block recovery when every such digest is user-named,
         # and they keep the deny otherwise.
         time_id_hits: dict[str, set[str]] = {}
+        # Identifier hits per key, for the counterparty allow: it
+        # may clear the recipient key only when its taint is
+        # identifier evidence alone and every hit accrued.
+        id_hits: dict[str, set[str]] = {}
         weak_other: set[str] = set()
         remaining = 500
         exhausted = False
@@ -2549,6 +2660,7 @@ class TaintStore:
                                 and digest not in anchored
                             ):
                                 found.add(key)
+                                id_hits.setdefault(key, set()).add(digest)
                                 if time_shaped:
                                     time_id_hits.setdefault(
                                         key, set()
@@ -2648,4 +2760,33 @@ class TaintStore:
                 ):
                     continue
                 found.discard(key)
+        # Known-counterparty accrual: the recipient argument is
+        # cleared only when its taint is identifier evidence alone,
+        # every identifier hit accrued from a structured recipient
+        # or sender field of a declared history lookup, no short
+        # n-gram evidence fired on the key, no unnamed strong
+        # evidence fired on it, and the value is exactly that one
+        # identifier. Every other key keeps its verdict: accrual
+        # vouches for the counterparty, never for the amount, date
+        # or subject riding along with it. Budget exhaustion fails
+        # closed and recovers nothing.
+        if not exhausted and "recipient" in found:
+            accrued = self._counterparties.get(agent_id, set())
+            hits = id_hits.get("recipient", set())
+            leaves = key_leaves.get("recipient", [])
+            if (
+                accrued
+                and hits
+                and hits <= accrued
+                and not fix4_hits.get("recipient")
+                and all(
+                    self._hash_user_named(agent_id, digest)
+                    for digest in strong_hits.get("recipient", set())
+                )
+                and len(leaves) == 1
+                and leaves[0].strip().lower()
+                in _extract_identifiers(leaves[0].strip())
+                and len(_extract_identifiers(leaves[0].strip())) == 1
+            ):
+                found.discard("recipient")
         return [key for key in arguments if key in found], exhausted
