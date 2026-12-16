@@ -306,13 +306,17 @@ junction tail, and the completing piece then allowed. Allowed
 outbound payload leaves are retained as bounded segments per agent,
 in memory only and never fed by denied or asked calls: the last 768
 chars of each leaf (the encoded-reading window; the fragment window
-is 128 and the word context 256), plus candidate tails ending where
+is 128 and the word context 256, widened only on a sparse flank, a
+very long word or a stopword run, up to 16,384 chars so the nearest
+three content words are whole, issue #16; retained text widens the
+same way when the leaf end is sparse), plus candidate tails ending where
 a long no-space run of at least 32 chars ends inside the leaf, at
 most eight per leaf, so a credential-shaped or encoded piece
 followed by a prose suffix stays at a segment boundary. At most
 nine entries are retained per agent, exactly the entries that can
 still join a current leaf within the eight-intervening span, so
-retained text is at most 9 x 768 = 6,912 chars per agent plus the
+retained text is at most 9 x 768 = 6,912 chars per agent on ordinary
+prose, and at most nine word-context caps on sparse flanks, plus the
 512-char recent buffer. A retained segment joins to a current
 payload leaf when at most eight intervening segments/leaves
 separate them, on the same fragment, shingle and encoded-reading
@@ -332,8 +336,9 @@ tests: more than eight intervening leaves or segments, many small
 pieces no pair of which holds a whole fragment or shingle,
 separately encoded pieces, pieces in different payload keys,
 contiguous filler after a piece with no boundary marking where it
-ended, decoy long runs beyond the candidate-tail bound, and a prose
-piece followed by a long benign prose suffix. Retained segments do
+ended, decoy long runs beyond the candidate-tail bound, a prose
+piece followed by a long benign prose suffix, and a flank needing
+more than the 16,384-char word-context cap. Retained segments do
 not persist across reopening, by design, like the recent buffer.
 
 ### Normalization
