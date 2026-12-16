@@ -9,6 +9,7 @@ import asyncio
 import json
 import subprocess
 import sys
+import tomllib
 from types import SimpleNamespace
 
 import pytest
@@ -150,10 +151,11 @@ def test_using_langchain_callback_without_framework_raises_import_error():
 
 def test_core_dependencies_do_not_include_frameworks():
     requirements = (ROOT / "requirements.txt").read_text()
-    pyproject = (ROOT / "pyproject.toml").read_text()
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    core_deps = [dep.lower() for dep in pyproject["project"].get("dependencies", [])]
     for name in ("langgraph", "langchain"):
         assert name not in requirements.lower(), f"{name} in requirements.txt"
-        assert name not in pyproject.lower(), f"{name} in pyproject.toml"
+        assert all(name not in dep for dep in core_deps), f"{name} in project.dependencies"
 
 
 # --- LangGraph wrapper: allow / deny / ask mapping -------------------------
