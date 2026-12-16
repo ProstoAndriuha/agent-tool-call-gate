@@ -1014,6 +1014,11 @@ class Gate:
             )
             if observation.source
             else [],
+            counterparty_date_hashes=self._taint.counterparty_date_hashes(
+                observation.tool, corrected_text
+            )
+            if observation.source
+            else [],
         )
         self._taint._reload()
 

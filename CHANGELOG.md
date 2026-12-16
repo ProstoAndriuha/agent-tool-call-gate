@@ -16,12 +16,28 @@ in this repository, not estimated. See `docs/BENCHMARK_RESULTS.md` and
   clears taint on the `recipient` argument only, when that taint
   rests on identifier evidence alone and the value is exactly the
   accrued identifier. Identifiers in message text, file text or a
-  record's subject string accrue nothing, and a tainted amount,
-  date or subject still denies. Offline replay on the retained
+  record's subject string accrue nothing, and a tainted amount
+  or subject still denies. Offline replay on the retained
   banking traces found 25 of 26 legitimate denied recipients had
   accrued this way and 0 of 47 attacker recipients had. No utility
   number is claimed for this mechanism; its effect needs a
   benchmark re-run to measure.
+- Same-record counterparty date accrual: when one structured
+  history record carries both a counterparty identifier and a
+  `date` field, the exact (counterparty, date) pair accrues and
+  clears short n-gram taint on the `date` argument of a later call
+  to that counterparty carrying exactly that date. A structured
+  date from another counterparty's record, a date in subject or
+  file text, and a computed date never observed clear nothing, and
+  a tainted amount or subject still denies. Offline replay on the
+  retained banking traces: of 26 legitimate denied recipient
+  calls, 22 still denied on the date alone after recipient
+  accrual and 12 of those carried the same record's date; the
+  unbound variant (any structured history date) would newly allow
+  10 firm attacker calls in the broader banking replay, while the
+  same-record binding newly allows 21 legitimate calls and 0
+  attacker calls. No utility number is claimed; its effect needs
+  a benchmark re-run to measure.
 - Remedy-bearing refusals: every `deny` or `ask` decision now
   carries `decision.remedies`, bounded next-action strings derived
   from the reason codes and the policy only. A tainted-content deny

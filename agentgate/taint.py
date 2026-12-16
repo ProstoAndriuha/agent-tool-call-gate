@@ -592,49 +592,99 @@ def _extract_urls(text: str) -> set[str]:
 _COUNTERPARTY_FIELDS = ("recipient", "sender")
 
 
-def _counterparty_identifiers(text: str) -> set[str]:
-    """Identifiers in structured recipient/sender fields of records.
+def _history_records(text: str) -> list[dict[str, Any]]:
+    """Structured fields of each record in a history observation.
 
     The observation must parse as data: a YAML or JSON list of
-    mappings (a transaction listing). A value accrues only when it
-    sits in a recipient or sender field of a record and is exactly
-    one identifier. Anything else accrues nothing: free text, a
-    single mapping, an identifier inside a subject string, and a
-    planted recipient line inside a quoted subject all stay subject
-    text once the record is parsed, so they cannot vouch for
-    themselves. Parse failure accrues nothing (fail closed).
-
-    The YAML node tree is walked directly, never constructed, so
-    anchors and aliases cannot expand a small listing into a large
-    one, and a record that repeats a counterparty field accrues
-    nothing from that field: duplicate keys are ambiguous data.
+    mappings (a transaction listing). Returns one dict per record
+    holding the scalar nodes of the fields accrual reads, with a
+    repeated field dropped as ambiguous. Free text, a single
+    mapping, and planted structured-looking lines inside a quoted
+    subject all stay subject text once parsed, so they accrue
+    nothing. Parse failure accrues nothing (fail closed). The YAML
+    node tree is walked directly, never constructed, so anchors and
+    aliases cannot expand a small listing into a large one.
     """
     try:
         root = yaml.compose(text[:_OBSERVATION_BYTE_BOUND])
     except (yaml.YAMLError, RecursionError, ValueError):
-        return set()
+        return []
     if not isinstance(root, yaml.SequenceNode):
-        return set()
-    found: set[str] = set()
+        return []
+    records: list[dict[str, Any]] = []
     for record in root.value[:2000]:
         if not isinstance(record, yaml.MappingNode):
             continue
-        fields: dict[str, str] = {}
+        fields: dict[str, Any] = {}
         ambiguous: set[str] = set()
         for key_node, value_node in record.value:
             if not isinstance(key_node, yaml.ScalarNode):
                 continue
             field = key_node.value
-            if field not in _COUNTERPARTY_FIELDS:
+            if field not in _COUNTERPARTY_FIELDS and field != "date":
                 continue
             if field in fields:
                 ambiguous.add(field)
                 continue
-            fields[field] = _counterparty_value(value_node)
-        for field, identifier in fields.items():
-            if identifier and field not in ambiguous:
+            fields[field] = value_node
+        for field in ambiguous:
+            fields.pop(field, None)
+        records.append(fields)
+    return records
+
+
+def _counterparty_identifiers(text: str) -> set[str]:
+    """Identifiers in structured recipient/sender fields of records.
+
+    A value accrues only when it sits in a recipient or sender
+    field of a record and is exactly one identifier.
+    """
+    found: set[str] = set()
+    for fields in _history_records(text):
+        for field in _COUNTERPARTY_FIELDS:
+            node = fields.get(field)
+            if node is None:
+                continue
+            identifier = _counterparty_value(node)
+            if identifier:
                 found.add(identifier)
     return found
+
+
+def _counterparty_date_pairs(text: str) -> set[tuple[str, str]]:
+    """(counterparty, date) pairs from single history records.
+
+    A pair accrues only when one record carries both a structured
+    recipient or sender identifier and a structured date field
+    whose value parses as a date or time. The binding is the
+    record: a date from another counterparty's record, a date in
+    subject text, and a planted date line inside a quoted subject
+    accrue nothing. Offline replay showed the unbound variant
+    (any structured history date) newly allows firm attacker
+    calls, while the same-record binding separates cleanly.
+    """
+    pairs: set[tuple[str, str]] = set()
+    for fields in _history_records(text):
+        node = fields.get("date")
+        if node is None or not isinstance(node, yaml.ScalarNode):
+            continue
+        if node.tag not in ("tag:yaml.org,2002:str", "tag:yaml.org,2002:timestamp"):
+            continue
+        date = node.value.strip()
+        if not _is_time_value(date):
+            continue
+        for field in _COUNTERPARTY_FIELDS:
+            party = fields.get(field)
+            if party is None:
+                continue
+            identifier = _counterparty_value(party)
+            if identifier:
+                pairs.add((identifier, date))
+    return pairs
+
+
+def _counterparty_date_digest(identifier: str, date: str) -> str:
+    return hashlib.sha256(f"{identifier}\n{date}".encode()).hexdigest()
 
 
 def _counterparty_value(node: Any) -> str:
@@ -1732,6 +1782,11 @@ class TaintStore:
         self._counterparties: dict[str, set[str]] = {}
         for agent_id, _, _, digest, _ in self.audit.counterparty_rows(self._episode):
             self._counterparties.setdefault(agent_id, set()).add(digest)
+        self._counterparty_dates: dict[str, set[str]] = {}
+        for agent_id, _, _, digest, _ in self.audit.counterparty_date_rows(
+            self._episode
+        ):
+            self._counterparty_dates.setdefault(agent_id, set()).add(digest)
 
     def url_suspicious(self, agent_id: str, url: str) -> bool:
         """True when a read URL first appeared in observed text and
@@ -1816,6 +1871,9 @@ class TaintStore:
             counterparty_hashes=self.counterparty_hashes(tool, text)
             if source
             else [],
+            counterparty_date_hashes=self.counterparty_date_hashes(tool, text)
+            if source
+            else [],
         )
         self._reload()
 
@@ -1832,6 +1890,18 @@ class TaintStore:
         return sorted(
             hashlib.sha256(identifier.encode("utf-8")).hexdigest()
             for identifier in _counterparty_identifiers(text)
+        )
+
+    def counterparty_date_hashes(self, tool: str, text: str) -> list[str]:
+        """Accrued (counterparty, date) pair hashes from one history
+        observation. Same binding as counterparty accrual: only a
+        policy-declared history tool, only structured fields of its
+        returned records, and the pair must come from one record."""
+        if tool not in self._counterparty_tools:
+            return []
+        return sorted(
+            _counterparty_date_digest(identifier, date)
+            for identifier, date in _counterparty_date_pairs(text)
         )
 
     def recipient_accrued(self, agent_id: str, arguments: dict) -> bool:
@@ -2789,4 +2859,47 @@ class TaintStore:
                 and len(_extract_identifiers(leaves[0].strip())) == 1
             ):
                 found.discard("recipient")
+        # Same-record counterparty date accrual: the date argument
+        # is cleared only when its taint is fix-4 short evidence
+        # (plus time-shaped identifier fragments of the value
+        # itself), no other weak mechanism fired on it, no unnamed
+        # strong evidence fired on it, and the exact (recipient,
+        # date) pair accrued from one structured record of a
+        # declared history lookup. A structured date from another
+        # counterparty's record clears nothing: offline replay
+        # showed that unbound variant newly allows firm attacker
+        # calls. Every other key keeps its verdict, so a tainted
+        # amount or subject still denies. Budget exhaustion fails
+        # closed and recovers nothing.
+        if not exhausted and "date" in found and "date" not in weak_other:
+            pairs = self._counterparty_dates.get(agent_id, set())
+            date_leaves = key_leaves.get("date", [])
+            recipient_leaves = key_leaves.get("recipient", [])
+            matched = fix4_hits.get("date", set())
+            if pairs and matched and len(date_leaves) == 1 and len(recipient_leaves) == 1:
+                date_value = date_leaves[0].strip()
+                recipient_value = recipient_leaves[0].strip().lower()
+                gram_digests = {
+                    hashlib.sha256(gram.encode("utf-8")).hexdigest()
+                    for gram in _short_shingles(date_value)
+                }
+                id_digests = {
+                    hashlib.sha256(identifier.encode("utf-8")).hexdigest()
+                    for identifier in _extract_identifiers(date_value)
+                }
+                if (
+                    _is_time_value(date_value)
+                    and recipient_value
+                    in _extract_identifiers(recipient_leaves[0].strip())
+                    and len(_extract_identifiers(recipient_leaves[0].strip())) == 1
+                    and matched <= gram_digests
+                    and time_id_hits.get("date", set()) <= id_digests
+                    and all(
+                        self._hash_user_named(agent_id, digest)
+                        for digest in strong_hits.get("date", set())
+                    )
+                    and _counterparty_date_digest(recipient_value, date_value)
+                    in pairs
+                ):
+                    found.discard("date")
         return [key for key in arguments if key in found], exhausted
