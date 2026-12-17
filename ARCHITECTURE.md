@@ -90,7 +90,20 @@ Loaded from a YAML file, validated at load time. A policy has:
   fingerprinted; there is no path or table to scope it to. Reads are
   classified by the raw tool name (`Gate.is_read_tool`): sanitised names
   are many-to-one, so a non-read whose name redacts to the same token as
-  a read must never be mistaken for one. Also optional:
+  a read must never be mistaken for one. Also optional: `write_tools`, a
+  list of tool names whose calls the gate taint-checks as write sinks, in
+  addition to the built-in `write_file`, `upload_file`, `update_row`, and
+  `send_email`. The four built-ins are always taint-checked without being
+  listed; a custom tool is taint-checked only when declared in
+  `flow.write_tools`, and an undeclared custom write tool is not treated
+  as a write sink. Declaring a tool does not deny its calls
+  unconditionally: it means tainted content flowing into it is checked
+  like the built-ins (and denied as a broad sink when tainted). A listed
+  tool must be declared in `tools` and must not be one of the four
+  built-ins, and names must be unique non-empty strings of at most 256
+  characters. Writes are classified by the raw tool name
+  (`Gate.is_write_tool`), while `Gate.write_tools` exposes sanitised
+  names for introspection only. Also optional:
   `counterparty_history_tools`, observed read tools whose structured
   records (a transaction listing) accrue known counterparties from
   their `recipient` and `sender` fields; accrual is bound to the

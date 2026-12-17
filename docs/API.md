@@ -131,6 +131,12 @@ the two built-ins plus every declared read tool. It is introspection
 only: sanitised names can collide across distinct raw names, so
 classification always uses `Gate.is_read_tool(tool)` with the raw
 tool name, which is how the integrations decide what to observe.
+Similarly, `Gate.write_tools` is the set of sanitised names the gate
+taint-checks as write sinks (the four built-ins `write_file`,
+`upload_file`, `update_row`, and `send_email` plus every tool
+declared in `flow.write_tools`), for introspection only; call
+classification always uses `Gate.is_write_tool(tool)` with the raw
+tool name.
 
 ```python
 import tempfile
@@ -317,7 +323,9 @@ Attributes: `version`, `default_action`, `ask_threshold`,
 `credentials` and `pii` (named regex patterns),
 `restricted_prefixes`, `restricted_tables`, `read_tools` (tuple of
 tool names declared in `flow.read_tools`, empty when none are
-declared), `counterparty_history_tools` (tuple of tool names
+declared), `write_tools` (tuple of tool names declared in
+`flow.write_tools`, empty when none are declared),
+`counterparty_history_tools` (tuple of tool names
 declared in `flow.counterparty_history_tools`, empty when none are
 declared), `bound_parameters` (mapping of write tool name to the
 tuple of bound argument names declared in
@@ -335,6 +343,29 @@ name `read_file` or `query_db` (the built-ins keep their own scoped
 sources), and loading fails with `PolicyError` for a non-list, a
 non-string or empty entry, a duplicate, a name longer than 256
 characters, or a name with no tool rule.
+
+A tool listed in `flow.write_tools` is taint-checked as a write sink
+alongside the four built-ins (`write_file`, `upload_file`,
+`update_row`, and `send_email`). The four built-ins are always
+taint-checked without being listed; a custom tool is taint-checked
+only when declared in `flow.write_tools`, and an undeclared custom
+write tool is not treated as a write sink. Declaring a tool does not
+deny its calls unconditionally; it means tainted content flowing into
+the tool's arguments is checked like the built-ins (and denied as a
+broad sink when tainted). The list must name tools declared in
+`tools`, must not re-list `write_file`, `upload_file`, `update_row`,
+or `send_email`, and loading fails with `PolicyError` for a non-list,
+a non-string or empty entry, a duplicate, a name longer than 256
+characters, or a name with no tool rule.
+
+```yaml
+version: 1
+flow:
+  write_tools: [post_slack]
+tools:
+  post_slack:
+    action: allow
+```
 
 A tool listed in `flow.counterparty_history_tools` must also be
 listed in `flow.read_tools`. Its results are parsed as structured
